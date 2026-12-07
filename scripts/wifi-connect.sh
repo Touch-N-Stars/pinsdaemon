@@ -3,7 +3,7 @@
 HOTSPOT_CONFIG_FILE="${HOTSPOT_CONFIG_FILE:-/opt/pinsdaemon/app/hotspot_config.json}"
 WIFI_CONFIG_FILE="${WIFI_CONFIG_FILE:-/opt/pinsdaemon/app/wifi_config.json}"
 DEFAULT_HOTSPOT_PASSWORD="touchnstars"
-COORDINATION_LOCK_FILE="/run/pins-wifi-coordination.lock"
+COORDINATION_LOCK_FILE="${PINS_WIFI_COORDINATION_LOCK_FILE:-/run/pins-wifi-coordination.lock}"
 COORDINATION_LOCK_WAIT_SECONDS="${PINS_WIFI_COORDINATION_LOCK_WAIT_SECONDS:-30}"
 DEFAULT_WIFI_INTERFACE="wlan0"
 RIG_NAME_COMMAND="${PINS_RIG_NAME_COMMAND:-/usr/local/bin/pins-rig-name}"
@@ -25,6 +25,8 @@ EXPLICIT_HOTSPOT_IFACE=false
 PASSWORD_STDIN=false
 AUTO_CONNECT="no"
 SAVED_NETWORKS=false
+REQUIRE_IDLE_AP=false
+IDLE_AP_DEFERRED_EXIT=3
 PROFILE_UUID=""
 PRIORITY=""
 
@@ -34,6 +36,12 @@ while [[ "$#" -gt 0 ]]; do
     case "$1" in
         --saved-networks)
             SAVED_NETWORKS=true
+            shift
+            ;;
+        --require-idle-ap)
+            # Background retries only: leave a single-radio AP untouched if
+            # any station is associated when the AP is about to be stopped.
+            REQUIRE_IDLE_AP=true
             shift
             ;;
         --profile-uuid)
@@ -558,6 +566,19 @@ echo "Preparing managed client Wi-Fi connection..."
 # 0. A single radio cannot scan/connect while it is still serving the AP.
 # Deactivate and remove the hotspot profile before asking NetworkManager to
 # return that radio to managed/client mode.
+if [ "$PARALLEL_WIFI_MODE" = false ] && [ "$REQUIRE_IDLE_AP" = true ] \
+    && is_hotspot_active_on_interface "$CLIENT_IFACE"; then
+    # Re-check at the last moment before the AP teardown. A station that
+    # joined after the caller's own check must not be disconnected by a
+    # background retry. Inspection failure fails closed.
+    if ! command -v iw >/dev/null 2>&1 \
+        || ! idle_ap_stations="$(iw dev "$CLIENT_IFACE" station dump 2>/dev/null)" \
+        || [ -n "$idle_ap_stations" ]; then
+        echo "Hotspot on $CLIENT_IFACE has connected stations (or they cannot be inspected); background retry deferred."
+        exit "$IDLE_AP_DEFERRED_EXIT"
+    fi
+fi
+
 if [ "$PARALLEL_WIFI_MODE" = false ]; then
     echo "Stopping single-adapter hotspot before client scan..."
     existing_hotspots=$(list_hotspot_profile_uuids)

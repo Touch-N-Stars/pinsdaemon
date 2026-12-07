@@ -33,10 +33,13 @@ class FakeProbe:
                 profile_uuid="client-profile",
                 activation_timestamp="1234",
                 addresses=(ipaddress.IPv4Interface("10.42.0.38/24"),),
+                active_connection="/org/freedesktop/NetworkManager/ActiveConnection/7",
             )
             if snapshot
             else None
         )
+        # None -> transport failure; "invalid" -> a non-pinsdaemon answer.
+        self.health_kind = None
         self.gateway = ipaddress.IPv4Address(gateway) if gateway else None
         self.gateway_reachable = gateway_reachable
         self.arp_reachable = arp_reachable
@@ -69,9 +72,26 @@ class FakeProbe:
     def local_ipv4_addresses(self):
         return self.local_addresses
 
-    def peer_health(self, _server, _interface, _timeout):
+    def peer_health_check(self, _server, _interface, _timeout):
         self.health_requests += 1
-        return self.peer_rig_id
+        if self.health_kind == "invalid":
+            return viability.HealthOutcome(viability.HEALTH_INVALID)
+        if not self.peer_rig_id:
+            return viability.HealthOutcome(viability.HEALTH_UNAVAILABLE)
+        return viability.HealthOutcome(viability.HEALTH_OK, self.peer_rig_id)
+
+
+class Clock:
+    """Controllable CLOCK_MONOTONIC stand-in."""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
 
 
 class ScriptedSystemProbe(viability.SystemProbe):
@@ -84,11 +104,13 @@ class ScriptedSystemProbe(viability.SystemProbe):
         addresses=("10.42.0.38/24",),
         mode_query_ok=True,
         timestamp=("1234",),
+        active_path=("/org/freedesktop/NetworkManager/ActiveConnection/7",),
     ):
         self.values = {
             "802-11-wireless.mode": [mode] if mode else [],
             "GENERAL.STATE": [state] if state else [],
             "GENERAL.CON-UUID": [device_uuid] if device_uuid else [],
+            "GENERAL.CON-PATH": list(active_path),
             "IP4.ADDRESS": list(addresses),
             "connection.timestamp": list(timestamp),
         }
@@ -336,20 +358,365 @@ class WifiViabilityTests(unittest.TestCase):
                 self.assertEqual(result.reason, reason)
                 self.assertEqual(probe.health_requests, 0)
 
-    def test_peer_health_loss_clears_identity_and_allows_normal_fallback_counting(self):
-        with tempfile.TemporaryDirectory() as directory:
-            state = Path(directory) / "peer.json"
-            local = Path(directory) / "rig-name"
-            probe = FakeProbe(peer_rig_id="pins-host")
-            self.evaluate(probe, state, local)
-            self.assertTrue(self.evaluate(probe, state, local).healthy)
+    # The original policy deleted the peer state on any failed /health
+    # request, so "timeout -> valid answer -> timeout" produced
+    # unhealthy/pending/unhealthy: three watchdog strikes although the peer
+    # answered. The tests below replace that assertion with the retention
+    # and invalidation rules.
 
+    def confirmed_peer(self, directory, clock, **probe_options):
+        state = Path(directory) / "peer.json"
+        local = Path(directory) / "rig-name"
+        local.write_text("pins-client\n", encoding="utf-8")
+        probe = FakeProbe(peer_rig_id="pins-host", **probe_options)
+        self.assertTrue(self.evaluate(probe, state, local).pending)
+        clock.advance(10)
+        self.assertTrue(self.evaluate(probe, state, local).healthy)
+        return probe, state, local
+
+    def test_transient_health_failure_keeps_confirmed_identity_without_refreshing_it(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            probe, state, local = self.confirmed_peer(directory, clock)
+            confirmed_at = json.loads(state.read_text(encoding="utf-8"))["observed_at"]
+
+            clock.advance(10)
             probe.peer_rig_id = None
             failed = self.evaluate(probe, state, local)
+            kept = json.loads(state.read_text(encoding="utf-8"))
 
-            self.assertFalse(state.exists())
+            clock.advance(10)
+            probe.peer_rig_id = "pins-host"
+            restored = self.evaluate(probe, state, local)
+
         self.assertFalse(failed.healthy)
-        self.assertEqual(failed.reason, "pins_health_unavailable")
+        self.assertEqual(failed.reason, "pins_peer_unreachable")  # ARP also failed
+        self.assertEqual(kept["observed_at"], confirmed_at)
+        self.assertEqual(kept["verified_rig_id"], "pins-host")
+        self.assertTrue(restored.healthy, "same peer within 30 s needs no new confirmation")
+        self.assertEqual(restored.reason, "peer_identity_confirmed")
+
+    def test_timeout_then_valid_answer_is_pending_not_a_failure(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            state = Path(directory) / "peer.json"
+            local = Path(directory) / "rig-name"
+            probe = FakeProbe(peer_rig_id=None)
+            first = self.evaluate(probe, state, local)
+            clock.advance(15)
+            probe.peer_rig_id = "pins-host"
+            second = self.evaluate(probe, state, local)
+            clock.advance(15)
+            probe.peer_rig_id = None
+            third = self.evaluate(probe, state, local)
+            clock.advance(15)
+            probe.peer_rig_id = "pins-host"
+            fourth = self.evaluate(probe, state, local)
+
+        self.assertEqual(
+            [r.status for r in (first, second, third, fourth)],
+            ["unhealthy", "pending", "unhealthy", "healthy"],
+        )
+        self.assertEqual(second.exit_code, 2)
+        self.assertEqual(probe.arp_requests, 0, "an unconfirmed peer never gets ARP retention")
+
+    def test_confirmed_peer_with_arp_reachable_link_is_degraded_within_grace(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            probe, state, local = self.confirmed_peer(directory, clock, arp_reachable=True)
+            confirmed_at = json.loads(state.read_text(encoding="utf-8"))["observed_at"]
+            probe.peer_rig_id = None
+            results = []
+            for _ in range(12):  # 12 x 15 s = 180 s, the default grace
+                clock.advance(15)
+                results.append(self.evaluate(probe, state, local))
+            persisted = json.loads(state.read_text(encoding="utf-8"))
+            clock.advance(15)
+            expired = self.evaluate(probe, state, local)
+
+        for result in results:
+            self.assertEqual(result.status, "degraded")
+            self.assertEqual(result.reason, "pins_peer_arp_reachable_health_unavailable")
+            self.assertEqual(result.rig_id, "pins-host")
+            self.assertEqual(result.exit_code, 3)
+            self.assertFalse(result.healthy)
+        self.assertEqual(persisted["observed_at"], confirmed_at, "ARP never refreshes identity")
+        self.assertEqual(expired.status, "unhealthy")
+        self.assertEqual(expired.reason, "pins_peer_health_grace_expired")
+        self.assertEqual(probe.arp_requests, 13)
+
+    def test_health_returning_after_long_outage_needs_fresh_confirmation_without_failure(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            probe, state, local = self.confirmed_peer(directory, clock, arp_reachable=True)
+            probe.peer_rig_id = None
+            for _ in range(4):
+                clock.advance(15)
+                self.assertTrue(self.evaluate(probe, state, local).degraded)
+            clock.advance(15)
+            probe.peer_rig_id = "pins-host"
+            back = self.evaluate(probe, state, local)
+            clock.advance(15)
+            confirmed = self.evaluate(probe, state, local)
+
+        self.assertTrue(back.pending, "stale identity needs a second answer")
+        self.assertTrue(confirmed.healthy)
+
+    def test_grace_cannot_be_extended_by_interleaved_pending_answers(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            probe, state, local = self.confirmed_peer(directory, clock, arp_reachable=True)
+            statuses = []
+            # Valid answers every 45 s are never fresh enough to confirm.
+            for step in range(16):
+                clock.advance(15)
+                probe.peer_rig_id = "pins-host" if step % 3 == 2 else None
+                statuses.append(self.evaluate(probe, state, local))
+
+        reasons = [r.reason for r in statuses]
+        self.assertFalse(any(r.healthy for r in statuses))
+        self.assertIn("pins_peer_health_grace_expired", reasons[12:])
+        self.assertTrue(
+            any(r in ("pins_peer_health_grace_expired", "peer_confirmation_timeout") for r in reasons[-3:])
+        )
+
+    def test_changing_identities_are_bounded_and_never_healthy(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            state = Path(directory) / "peer.json"
+            local = Path(directory) / "rig-name"
+            probe = FakeProbe()
+            results = []
+            for step in range(8):
+                probe.peer_rig_id = "pins-a" if step % 2 == 0 else "pins-b"
+                results.append(self.evaluate(probe, state, local))
+                clock.advance(15)
+
+        self.assertFalse(any(r.healthy for r in results))
+        self.assertEqual({r.status for r in results[:5]}, {"pending"})  # within 60 s
+        self.assertEqual(results[-1].reason, "peer_confirmation_timeout")
+        self.assertEqual(results[-1].exit_code, 1)
+
+    def test_invalid_payload_interleaved_with_pending_is_still_bounded(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            state = Path(directory) / "peer.json"
+            local = Path(directory) / "rig-name"
+            probe = FakeProbe(peer_rig_id="pins-a")
+            results = []
+            for step in range(8):
+                probe.health_kind = "invalid" if step % 2 == 0 else None
+                results.append(self.evaluate(probe, state, local))
+                clock.advance(40)  # answers too far apart to confirm
+
+        self.assertFalse(any(r.healthy for r in results))
+        self.assertEqual(results[0].reason, "pins_health_invalid")
+        self.assertEqual(results[-1].reason, "peer_confirmation_timeout")
+
+    def test_invalid_payload_revokes_verification_and_arp_retention(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            probe, state, local = self.confirmed_peer(directory, clock, arp_reachable=True)
+            clock.advance(10)
+            probe.health_kind = "invalid"
+            invalid = self.evaluate(probe, state, local)
+            clock.advance(10)
+            probe.health_kind = None
+            probe.peer_rig_id = None
+            after = self.evaluate(probe, state, local)
+
+        self.assertEqual(invalid.reason, "pins_health_invalid")
+        self.assertEqual(after.reason, "pins_health_unavailable")
+        self.assertEqual(probe.arp_requests, 0)
+
+    def test_new_or_unconfirmed_peer_never_gets_arp_retention(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            state = Path(directory) / "peer.json"
+            local = Path(directory) / "rig-name"
+            probe = FakeProbe(arp_reachable=True)
+            self.assertTrue(self.evaluate(probe, state, local).pending)
+            clock.advance(10)
+            probe.peer_rig_id = None
+            result = self.evaluate(probe, state, local)
+
+        self.assertEqual(result.reason, "pins_health_unavailable")
+        self.assertEqual(probe.arp_requests, 0)
+
+    def test_association_or_dhcp_server_change_discards_verified_peer(self):
+        for change in ("active_connection", "profile", "dhcp_server"):
+            clock = Clock()
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory, patch.object(
+                viability.time, "monotonic", clock
+            ):
+                probe, state, local = self.confirmed_peer(directory, clock, arp_reachable=True)
+                if change == "active_connection":
+                    probe.snapshot = viability.ClientSnapshot(
+                        "client-profile", "1234", probe.snapshot.addresses,
+                        "/org/freedesktop/NetworkManager/ActiveConnection/8",
+                    )
+                elif change == "profile":
+                    probe.snapshot = viability.ClientSnapshot(
+                        "other-profile", "1234", probe.snapshot.addresses,
+                        probe.snapshot.active_connection,
+                    )
+                else:
+                    probe.server = ipaddress.IPv4Address("10.42.0.2")
+                clock.advance(10)
+                probe.peer_rig_id = None
+                result = self.evaluate(probe, state, local)
+                self.assertEqual(result.reason, "pins_health_unavailable")
+                self.assertEqual(probe.arp_requests, 0)
+
+    def test_periodic_connection_timestamp_refresh_does_not_reset_confirmation(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            probe, state, local = self.confirmed_peer(directory, clock)
+            probe.snapshot = viability.ClientSnapshot(
+                "client-profile", "1534", probe.snapshot.addresses, probe.snapshot.active_connection
+            )
+            clock.advance(10)
+            result = self.evaluate(probe, state, local)
+
+        self.assertTrue(result.healthy)
+
+    def test_peer_and_link_loss_still_fail_for_a_confirmed_peer(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            probe, state, local = self.confirmed_peer(directory, clock, arp_reachable=False)
+            probe.peer_rig_id = None
+            results = []
+            for _ in range(3):
+                clock.advance(10)
+                results.append(self.evaluate(probe, state, local))
+            probe.snapshot = None
+            clock.advance(10)
+            association_lost = self.evaluate(probe, state, local)
+            state_after_loss = state.exists()
+
+        self.assertEqual([r.reason for r in results], ["pins_peer_unreachable"] * 3)
+        self.assertEqual({r.exit_code for r in results}, {1})
+        self.assertEqual(association_lost.reason, "active_infrastructure_client_required")
+        self.assertFalse(state_after_loss)
+
+    def test_own_identity_after_confirmation_revokes_retention(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            probe, state, local = self.confirmed_peer(directory, clock, arp_reachable=True)
+            clock.advance(10)
+            probe.peer_rig_id = "pins-client"
+            own = self.evaluate(probe, state, local)
+            clock.advance(10)
+            probe.peer_rig_id = None
+            after = self.evaluate(probe, state, local)
+
+        self.assertEqual(own.reason, "peer_identity_matches_local_rig")
+        self.assertEqual(after.reason, "pins_health_unavailable")
+        self.assertEqual(probe.arp_requests, 0)
+
+    def test_stale_schema_two_identity_needs_fresh_confirmation(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            probe, state, local = self.confirmed_peer(directory, clock)
+            clock.advance(31)
+            result = self.evaluate(probe, state, local)
+        self.assertTrue(result.pending)
+
+    def test_corrupt_or_foreign_state_files_fail_safe(self):
+        clock = Clock()
+        for content in ("{not json", "[]", json.dumps({"schema": 2, "verified_rig_id": "pins-host"}), "x" * 5000):
+            with self.subTest(content=content[:20]), tempfile.TemporaryDirectory() as directory, patch.object(
+                viability.time, "monotonic", clock
+            ):
+                state = Path(directory) / "peer.json"
+                state.write_text(content, encoding="utf-8")
+                probe = FakeProbe(peer_rig_id=None, arp_reachable=True)
+                result = self.evaluate(probe, state, Path(directory) / "rig-name")
+                self.assertEqual(result.reason, "pins_health_unavailable")
+                self.assertEqual(probe.arp_requests, 0)
+
+    def test_degraded_grace_zero_disables_retention(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, patch.object(viability.time, "monotonic", clock):
+            probe, state, local = self.confirmed_peer(directory, clock, arp_reachable=True)
+            probe.peer_rig_id = None
+            clock.advance(10)
+            result = viability.validate_once(
+                probe, interface="wlan0", peer_state_file=state, local_rig_name_file=local,
+                ping_timeout=2, health_timeout=1.0, probe_gateway=True, degraded_grace=0,
+            )
+        self.assertEqual(result.reason, "pins_peer_health_grace_expired")
+
+    def test_exit_codes_follow_documented_contract(self):
+        cases = {
+            "healthy": 0, "unhealthy": 1, "pending": 2, "degraded": 3, "unexpected": 1,
+        }
+        for status, code in cases.items():
+            self.assertEqual(viability.ValidationResult(status, "pins-peer", "x").exit_code, code)
+        for status, code in cases.items():
+            with self.subTest(status=status), patch.object(
+                viability, "validate_once",
+                return_value=viability.ValidationResult(status, "pins-peer", "reason", "pins-host"),
+            ), patch.object(sys, "argv", ["viability", "--interface", "wlan0"]), patch(
+                "builtins.print"
+            ) as printed:
+                self.assertEqual(viability.main(), code)
+                printed.assert_called_once_with(
+                    f"PINS_WIFI_VIABILITY status={status} mode=pins-peer reason=reason rig_id=pins-host"
+                )
+
+    def test_degraded_grace_configuration_is_bounded(self):
+        for raw, expected in (("", 180), ("60", 60), ("0", 0), ("-1", 180), ("99999", 180), ("abc", 180)):
+            with self.subTest(raw=raw), patch.dict(viability.os.environ, {"PINS_WIFI_PEER_DEGRADED_GRACE": raw}):
+                self.assertEqual(viability._env_degraded_grace(), expected)
+        with patch.object(sys, "argv", ["v", "--interface", "wlan0", "--degraded-grace", "5000"]), patch(
+            "sys.stderr"
+        ), self.assertRaises(SystemExit):
+            viability.parse_args()
+
+    def test_peer_health_check_separates_transport_failures_from_invalid_answers(self):
+        class Response:
+            def __init__(self, status, body, content_type="application/json"):
+                self.status = status
+                self.body = body
+                self.content_type = content_type
+
+            def read(self, _limit):
+                return self.body
+
+            def getheader(self, _name, default=""):
+                return self.content_type
+
+        valid = json.dumps(
+            {"status": "ok", "service": "pinsdaemon", "rigId": "pins-host", "apiVersion": 2}
+        ).encode()
+        cases = [
+            (TimeoutError("timed out"), viability.HEALTH_UNAVAILABLE),
+            (ConnectionRefusedError(), viability.HEALTH_UNAVAILABLE),
+            (viability.http.client.RemoteDisconnected("closed"), viability.HEALTH_UNAVAILABLE),
+            (Response(503, b""), viability.HEALTH_UNAVAILABLE),
+            (Response(404, b""), viability.HEALTH_INVALID),
+            (Response(200, b"<html>", "text/html"), viability.HEALTH_INVALID),
+            (Response(200, b"{bad"), viability.HEALTH_INVALID),
+            (Response(200, json.dumps({"status": "ok"}).encode()), viability.HEALTH_INVALID),
+            (Response(200, b"x" * (viability.MAX_HEALTH_RESPONSE_BYTES + 1)), viability.HEALTH_INVALID),
+            (Response(200, valid), viability.HEALTH_OK),
+        ]
+        for outcome, expected in cases:
+            with self.subTest(outcome=outcome), patch.object(
+                viability.http.client.HTTPConnection, "request"
+            ), patch.object(
+                viability.http.client.HTTPConnection,
+                "getresponse",
+                side_effect=outcome if isinstance(outcome, BaseException) else None,
+                return_value=None if isinstance(outcome, BaseException) else outcome,
+            ):
+                result = viability.SystemProbe().peer_health_check(
+                    ipaddress.IPv4Address("10.42.0.1"), "wlan0", 1.0
+                )
+                self.assertEqual(result.kind, expected)
+                if expected == viability.HEALTH_OK:
+                    self.assertEqual(result.rig_id, "pins-host")
 
     def test_own_rig_identity_is_never_accepted_as_peer(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -434,6 +801,8 @@ class WifiViabilityTests(unittest.TestCase):
             ScriptedSystemProbe(timestamp=()),
             ScriptedSystemProbe(timestamp=("unknown",)),
             ScriptedSystemProbe(timestamp=("0",)),
+            ScriptedSystemProbe(active_path=()),
+            ScriptedSystemProbe(active_path=("/org/freedesktop/NetworkManager/Settings/3",)),
         ):
             with self.subTest(values=probe.values):
                 self.assertIsNone(probe.client_snapshot("wlan0"))

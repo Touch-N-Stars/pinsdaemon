@@ -7,6 +7,24 @@ network without a default gateway is accepted only when NetworkManager shows
 an active infrastructure profile with IPv4 configuration and the DHCP server
 answers with a stable, valid pinsdaemon identity on the unauthenticated
 ``/health`` endpoint.
+
+Result contract (one ``PINS_WIFI_VIABILITY`` line on stdout plus exit code):
+
+====  ==========  ===========================================================
+exit  status      meaning
+====  ==========  ===========================================================
+0     healthy     gateway reachable, or PINS peer identity confirmed
+2     pending     a valid foreign PINS identity answered but is not (yet)
+                  confirmed by a second fresh response on this association
+3     degraded    a peer *previously confirmed on this same association*
+                  did not answer ``/health`` but answered a fresh ARP
+                  request; the link is up, the remote daemon is not.  This
+                  is never a verified identity and never commits a
+                  connection; it is bounded by the degraded grace period.
+1     unhealthy   anything else, including grace/confirmation expiry
+====  ==========  ===========================================================
+
+Callers that commit a connection accept only exit 0 with ``status=healthy``.
 """
 
 from __future__ import annotations
@@ -31,8 +49,42 @@ DEFAULT_PEER_STATE_FILE = "/run/pins-wifi-watchdog.peer.json"
 DEFAULT_LOCAL_RIG_NAME_FILE = "/etc/pins/rig-name"
 RIG_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 INTERFACE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+ACTIVE_CONNECTION_PATH_RE = re.compile(
+    r"^/org/freedesktop/NetworkManager/ActiveConnection/[0-9]{1,10}$"
+)
 MAX_HEALTH_RESPONSE_BYTES = 64 * 1024
 PEER_CONFIRMATION_MAX_AGE_SECONDS = 30
+PEER_STATE_SCHEMA = 2
+# A peer confirmed on the current association keeps its Wi-Fi link while its
+# /health endpoint is unavailable but a fresh ARP reply proves the link, for
+# at most this long without a renewed confirmation. It covers a pinsdaemon
+# restart (systemd RestartSec=5 plus uvicorn start-up) and a package upgrade
+# restart with margin. After it expires the watchdog counts normal failures.
+DEFAULT_DEGRADED_GRACE_SECONDS = 180
+MAX_DEGRADED_GRACE_SECONDS = 1800
+# An association that never confirmed a peer may answer "pending" (a valid
+# but unconfirmed or changing identity) for at most this long before such
+# answers count as failures again.  Pending answers no longer add failure
+# strikes, so this bound keeps an invalid client from being kept forever.
+PEER_PENDING_LIMIT_SECONDS = 60
+ASSOCIATION_KEYS = ("interface", "profile_uuid", "active_connection", "dhcp_server")
+
+HEALTH_OK = "ok"
+HEALTH_UNAVAILABLE = "unavailable"
+HEALTH_INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class HealthOutcome:
+    """Result of one /health request.
+
+    ``unavailable`` means no complete answer (timeout, refused, reset or a
+    5xx server error); ``invalid`` means something answered with a response
+    that is not a valid pinsdaemon identity.
+    """
+
+    kind: str
+    rig_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -49,6 +101,14 @@ class ValidationResult:
     @property
     def pending(self) -> bool:
         return self.status == "pending"
+
+    @property
+    def degraded(self) -> bool:
+        return self.status == "degraded"
+
+    @property
+    def exit_code(self) -> int:
+        return {"healthy": 0, "pending": 2, "degraded": 3}.get(self.status, 1)
 
     def log_line(self) -> str:
         fields = [
@@ -67,6 +127,11 @@ class ClientSnapshot:
     profile_uuid: str
     activation_timestamp: str
     addresses: tuple[ipaddress.IPv4Interface, ...]
+    # NetworkManager's D-Bus path of the active connection. Unlike
+    # connection.timestamp, which NetworkManager refreshes periodically while
+    # a connection stays active, it changes only when the profile is
+    # (re)activated, so it identifies one association.
+    active_connection: str = ""
 
 
 class ProbeFailure(RuntimeError):
@@ -223,6 +288,9 @@ class SystemProbe:
         device_uuid = self._nmcli_values("GENERAL.CON-UUID", "device", "show", interface)
         if device_uuid != [active_uuid]:
             return None
+        active_path = self._nmcli_values("GENERAL.CON-PATH", "device", "show", interface)
+        if len(active_path) != 1 or not ACTIVE_CONNECTION_PATH_RE.fullmatch(active_path[0]):
+            return None
 
         addresses = tuple(
             address
@@ -241,6 +309,7 @@ class SystemProbe:
             profile_uuid=active_uuid,
             activation_timestamp=timestamp[0],
             addresses=addresses,
+            active_connection=active_path[0],
         )
 
     def default_gateway(self, interface: str) -> ipaddress.IPv4Address | None:
@@ -308,6 +377,12 @@ class SystemProbe:
     def peer_health(
         self, server: ipaddress.IPv4Address, interface: str, timeout: float
     ) -> str | None:
+        outcome = self.peer_health_check(server, interface, timeout)
+        return outcome.rig_id if outcome.kind == HEALTH_OK else None
+
+    def peer_health_check(
+        self, server: ipaddress.IPv4Address, interface: str, timeout: float
+    ) -> HealthOutcome:
         class BoundHTTPConnection(http.client.HTTPConnection):
             def connect(bound_self) -> None:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -334,20 +409,27 @@ class SystemProbe:
             )
             response = connection.getresponse()
             body = response.read(MAX_HEALTH_RESPONSE_BYTES + 1)
-            if response.status != 200 or len(body) > MAX_HEALTH_RESPONSE_BYTES:
-                return None
-            content_type = response.getheader("Content-Type", "").lower()
-            if "application/json" not in content_type:
-                return None
-            try:
-                payload = json.loads(body.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                return None
-            return _valid_health_identity(payload)
         except (OSError, http.client.HTTPException):
-            return None
+            # Timeout, refused, reset or a truncated answer: no evidence about
+            # the identity, only that the daemon did not answer in time.
+            return HealthOutcome(HEALTH_UNAVAILABLE)
         finally:
             connection.close()
+        if 500 <= response.status <= 599:
+            return HealthOutcome(HEALTH_UNAVAILABLE)
+        if response.status != 200 or len(body) > MAX_HEALTH_RESPONSE_BYTES:
+            return HealthOutcome(HEALTH_INVALID)
+        content_type = (response.getheader("Content-Type", "") or "").lower()
+        if "application/json" not in content_type:
+            return HealthOutcome(HEALTH_INVALID)
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return HealthOutcome(HEALTH_INVALID)
+        rig_id = _valid_health_identity(payload)
+        if rig_id is None:
+            return HealthOutcome(HEALTH_INVALID)
+        return HealthOutcome(HEALTH_OK, rig_id)
 
 
 def _read_local_rig_id(path: Path) -> str:
@@ -418,6 +500,7 @@ def validate_once(
     ping_timeout: int,
     health_timeout: float,
     probe_gateway: bool,
+    degraded_grace: float = DEFAULT_DEGRADED_GRACE_SECONDS,
 ) -> ValidationResult:
     try:
         gateway = probe.default_gateway(interface)
@@ -475,38 +558,165 @@ def validate_once(
             f"dhcp_server_is_local_address:{dhcp_server}",
         )
 
-    rig_id = probe.peer_health(dhcp_server, interface, health_timeout)
-    local_rig_id = _read_local_rig_id(local_rig_name_file)
-    if not rig_id:
-        _clear_peer_state(peer_state_file)
-        return ValidationResult("unhealthy", "pins-peer", "pins_health_unavailable")
-    if local_rig_id and rig_id == local_rig_id:
-        _clear_peer_state(peer_state_file)
-        return ValidationResult("unhealthy", "pins-peer", "peer_identity_matches_local_rig")
+    return _validate_peer(
+        probe,
+        interface=interface,
+        snapshot=snapshot,
+        dhcp_server=dhcp_server,
+        peer_state_file=peer_state_file,
+        local_rig_id=_read_local_rig_id(local_rig_name_file),
+        ping_timeout=ping_timeout,
+        health_timeout=health_timeout,
+        degraded_grace=degraded_grace,
+    )
 
-    identity = {
-        "schema": 1,
+
+def _timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _age(now: float, value: object) -> float | None:
+    """Seconds since a monotonic timestamp, or None if absent/in the future."""
+    stamp = _timestamp(value)
+    if stamp is None or stamp > now:
+        return None
+    return now - stamp
+
+
+def _validate_peer(
+    probe: SystemProbe,
+    *,
+    interface: str,
+    snapshot: ClientSnapshot,
+    dhcp_server: ipaddress.IPv4Address,
+    peer_state_file: Path,
+    local_rig_id: str,
+    ping_timeout: int,
+    health_timeout: float,
+    degraded_grace: float,
+) -> ValidationResult:
+    """Validate a gatewayless PINS peer, keeping per-association state.
+
+    The state file holds two layers. The association (interface, profile,
+    active connection, DHCP server) owns ``unverified_since`` and
+    ``verified_rig_id``; any change of association discards the whole file.
+    The identity layer (``rig_id``, ``confirmed``, ``observed_at``) is only
+    advanced by a valid /health answer, never by a failed request or ARP.
+    All times are CLOCK_MONOTONIC seconds (the file lives in /run, which does
+    not survive a reboot).
+    """
+    now = time.monotonic()
+    association = {
         "interface": interface,
         "profile_uuid": snapshot.profile_uuid,
-        "activation_timestamp": snapshot.activation_timestamp,
+        "active_connection": snapshot.active_connection,
         "dhcp_server": str(dhcp_server),
-        "rig_id": rig_id,
     }
     previous = _read_peer_state(peer_state_file)
-    previous_observed_at = previous.get("observed_at")
-    now = int(time.time())
-    recent = (
-        isinstance(previous_observed_at, int)
-        and not isinstance(previous_observed_at, bool)
-        and 0 <= now - previous_observed_at <= PEER_CONFIRMATION_MAX_AGE_SECONDS
+    if previous.get("schema") == PEER_STATE_SCHEMA and all(
+        previous.get(key) == value for key, value in association.items()
+    ):
+        state = dict(previous)
+    else:
+        state = {"schema": PEER_STATE_SCHEMA, **association}
+    state["activation_timestamp"] = snapshot.activation_timestamp  # diagnostics only
+
+    def verified_rig() -> str:
+        value = state.get("verified_rig_id")
+        if isinstance(value, str) and RIG_ID_RE.fullmatch(value) and value != local_rig_id:
+            return value
+        return ""
+
+    def unverified_age() -> float:
+        age = _age(now, state.get("unverified_since"))
+        if age is None:
+            state["unverified_since"] = now
+            return 0.0
+        return age
+
+    def forget_identity() -> None:
+        state.update(rig_id="", confirmed=False, observed_at=None, verified_rig_id="")
+
+    def finish(result: ValidationResult) -> ValidationResult:
+        state["last_status"] = result.status
+        state["last_reason"] = result.reason
+        state["updated_at"] = now
+        _write_peer_state(peer_state_file, state)
+        return result
+
+    outcome = probe.peer_health_check(dhcp_server, interface, health_timeout)
+
+    if outcome.kind == HEALTH_OK and outcome.rig_id:
+        rig_id = outcome.rig_id
+        if local_rig_id and rig_id == local_rig_id:
+            forget_identity()
+            unverified_age()
+            return finish(
+                ValidationResult("unhealthy", "pins-peer", "peer_identity_matches_local_rig")
+            )
+        observed_age = _age(now, state.get("observed_at"))
+        if (
+            state.get("rig_id") == rig_id
+            and observed_age is not None
+            and observed_age <= PEER_CONFIRMATION_MAX_AGE_SECONDS
+        ):
+            state.update(
+                rig_id=rig_id,
+                confirmed=True,
+                observed_at=now,
+                verified_rig_id=rig_id,
+                unverified_since=None,
+            )
+            return finish(
+                ValidationResult("healthy", "pins-peer", "peer_identity_confirmed", rig_id)
+            )
+        # First, changed or stale identity: needs a second fresh answer.
+        if verified_rig() and verified_rig() != rig_id:
+            state["verified_rig_id"] = ""
+        limit = PEER_PENDING_LIMIT_SECONDS
+        if verified_rig() == rig_id:
+            limit = max(limit, degraded_grace)
+        state.update(rig_id=rig_id, confirmed=False, observed_at=now)
+        if unverified_age() > limit:
+            return finish(
+                ValidationResult("unhealthy", "pins-peer", "peer_confirmation_timeout", rig_id)
+            )
+        return finish(
+            ValidationResult("pending", "pins-peer", "peer_identity_pending", rig_id)
+        )
+
+    if outcome.kind != HEALTH_UNAVAILABLE:
+        # Something answered, but not with a valid pinsdaemon identity.
+        forget_identity()
+        unverified_age()
+        return finish(ValidationResult("unhealthy", "pins-peer", "pins_health_invalid"))
+
+    # /health did not answer. Only a peer confirmed on this very association
+    # may be kept on link evidence; the identity timestamp is not refreshed.
+    age = unverified_age()
+    known_peer = verified_rig()
+    if not known_peer:
+        return finish(ValidationResult("unhealthy", "pins-peer", "pins_health_unavailable"))
+    if not probe.arp_gateway(interface, dhcp_server, ping_timeout):
+        return finish(
+            ValidationResult("unhealthy", "pins-peer", "pins_peer_unreachable", known_peer)
+        )
+    if age >= degraded_grace:
+        return finish(
+            ValidationResult(
+                "unhealthy", "pins-peer", "pins_peer_health_grace_expired", known_peer
+            )
+        )
+    return finish(
+        ValidationResult(
+            "degraded",
+            "pins-peer",
+            "pins_peer_arp_reachable_health_unavailable",
+            known_peer,
+        )
     )
-    stable = recent and all(previous.get(key) == value for key, value in identity.items())
-    identity["confirmed"] = stable
-    identity["observed_at"] = now
-    _write_peer_state(peer_state_file, identity)
-    if not stable:
-        return ValidationResult("pending", "pins-peer", "peer_identity_pending", rig_id)
-    return ValidationResult("healthy", "pins-peer", "peer_identity_confirmed", rig_id)
 
 
 def parse_args() -> argparse.Namespace:
@@ -529,6 +739,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Keep historic initial handling for networks that advertise a gateway.",
     )
+    parser.add_argument(
+        "--degraded-grace",
+        type=float,
+        default=_env_degraded_grace(),
+        help="Seconds a confirmed peer may stay degraded (link up, /health down).",
+    )
     args = parser.parse_args()
     if not INTERFACE_RE.fullmatch(args.interface):
         parser.error("invalid interface")
@@ -538,7 +754,23 @@ def parse_args() -> argparse.Namespace:
         parser.error("health timeout must be between 0.1 and 10 seconds")
     if not 0 <= args.confirmation_delay <= 5:
         parser.error("confirmation delay must be between 0 and 5 seconds")
+    if not 0 <= args.degraded_grace <= MAX_DEGRADED_GRACE_SECONDS:
+        parser.error(
+            f"degraded grace must be between 0 and {MAX_DEGRADED_GRACE_SECONDS} seconds"
+        )
     return args
+
+
+def _env_degraded_grace() -> float:
+    """PINS_WIFI_PEER_DEGRADED_GRACE, falling back to the default if invalid."""
+    raw = os.environ.get("PINS_WIFI_PEER_DEGRADED_GRACE", "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_DEGRADED_GRACE_SECONDS
+    except ValueError:
+        return DEFAULT_DEGRADED_GRACE_SECONDS
+    if not 0 <= value <= MAX_DEGRADED_GRACE_SECONDS:
+        return DEFAULT_DEGRADED_GRACE_SECONDS
+    return value
 
 
 def main() -> int:
@@ -550,6 +782,7 @@ def main() -> int:
         "ping_timeout": args.ping_timeout,
         "health_timeout": args.health_timeout,
         "probe_gateway": not args.connection_commit,
+        "degraded_grace": args.degraded_grace,
     }
     probe = SystemProbe()
     result = validate_once(probe, **kwargs)
@@ -557,9 +790,7 @@ def main() -> int:
         time.sleep(args.confirmation_delay)
         result = validate_once(probe, **kwargs)
     print(result.log_line())
-    if result.healthy:
-        return 0
-    return 2 if result.pending else 1
+    return result.exit_code
 
 
 if __name__ == "__main__":
