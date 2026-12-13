@@ -182,22 +182,30 @@ class SavedNetworkTests(unittest.TestCase):
 
 class BackgroundRetryTests(unittest.TestCase):
     def test_retry_cooldown_and_single_radio_stations(self):
+        # Stations are inspected on every tick (they also feed the departure
+        # grace), and the time gates apply only once the AP is idle.
         with tempfile.TemporaryDirectory() as directory, patch.object(
             auto, "RETRY_STATE_FILE", str(Path(directory) / "attempt")
-        ), patch.object(auto, "hotspot_is_ready", return_value=True), patch.object(
-            auto, "run_command", return_value=subprocess.CompletedProcess([], 0, "Station aa:bb", "")
-        ) as run:
+        ), patch.object(auto, "AUTOMANAGE_STATE_FILE", str(Path(directory) / "state.json")), patch.object(
+            auto, "hotspot_is_ready", return_value=True
+        ), patch.object(
+            auto, "run_command", return_value=subprocess.CompletedProcess([], 0, "", "")
+        ) as run, patch("builtins.print"):
             auto.remember_attempt(1000)
             self.assertFalse(auto.background_retry_allowed("wlan0", "wlan0", 1100))
-            run.assert_not_called()
-            self.assertFalse(auto.background_retry_allowed("wlan0", "wlan0", 1121))
-            run.return_value.stdout = ""
             self.assertTrue(auto.background_retry_allowed("wlan0", "wlan0", 1121))
+            run.return_value.stdout = "Station aa:bb (on wlan0)"
+            self.assertFalse(auto.background_retry_allowed("wlan0", "wlan0", 1200))
+            run.return_value.stdout = ""
+            self.assertFalse(auto.background_retry_allowed("wlan0", "wlan0", 1200 + 299))
+            self.assertTrue(auto.background_retry_allowed("wlan0", "wlan0", 1200 + 300))
             run.return_value.returncode = 1
-            self.assertFalse(auto.background_retry_allowed("wlan0", "wlan0", 1121))
+            self.assertFalse(auto.background_retry_allowed("wlan0", "wlan0", 2000))
 
     def test_two_radio_retry_does_not_inspect_ap_stations(self):
-        with patch.object(auto, "RETRY_STATE_FILE", "nonexistent"), patch.object(auto, "run_command") as run:
+        with patch.object(auto, "RETRY_STATE_FILE", "nonexistent"), patch.object(
+            auto, "AUTOMANAGE_STATE_FILE", "nonexistent-state"
+        ), patch.object(auto, "run_command") as run:
             self.assertTrue(auto.background_retry_allowed("wlan0", "wlan1", 1000))
             run.assert_not_called()
 

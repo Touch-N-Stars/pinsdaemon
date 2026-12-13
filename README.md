@@ -73,7 +73,7 @@ graph TD
   WifiObserver -->|Persist manual client hand-off only| WifiConfig[(wifi_config.json)]
 
   Timer[pins-wifi-watchdog.timer, every 10s] --> Watchdog[pins-wifi-watchdog.sh]
-  Watchdog -->|Validate gateway or local PINS peer; fallback after N failures| WifiConnect
+  Watchdog -->|Validate gateway or local PINS peer; fallback after N genuine failures| WifiConnect
 ```
 
 The daemon provides a facade over system shell scripts. Long-running tasks (like upgrades or Wi-Fi connections) are executed asynchronously as "Jobs". Clients receive a `Job ID` immediately and can use it to poll status or stream logs via WebSockets.
@@ -289,7 +289,7 @@ Runtime behavior:
 - `wifi_config.json` is updated atomically only after the requested profile is active on the selected client interface and has an IPv4 address. A failed request keeps the previous desired network and rolls back to the hotspot.
 - New client profiles require IPv4 for NetworkManager activation. Existing profiles that activate with IPv6 first get up to 45 additional seconds for IPv4 to become ready before rollback; the requested profile must remain active on the selected interface throughout that wait.
 - With two Wi-Fi adapters, the internal adapter remains the default client and the optional second adapter hosts the hotspot while using ordinary gateway-based home Wi-Fi. With one adapter, the hotspot is stopped before the client attempt and restored on failure. When one PINS rig joins another PINS hotspot, its own managed AP is temporarily suspended because both field hotspots use `10.42.0.1/24`.
-- `pins-wifi-watchdog.timer` runs `pins-wifi-watchdog.sh` every 10s. Networks advertising a default gateway first use an interface-bound gateway ping. If ICMP is filtered, a fresh interface-bound ARP reply from the on-link gateway also counts as healthy, provided NetworkManager confirms an active infrastructure client with IPv4. This requires `iputils-arping`; cached neighbours, association alone, and Internet connectivity are not liveness evidence. A gatewayless network is healthy only when NetworkManager reports an active infrastructure profile with IPv4, identifies an on-link DHCP server, and `http://<DHCP-server>:8000/health` returns the same valid, non-local PINS identity on consecutive checks. The short probe never uses the API secret. After 3 consecutive failed checks (~30 seconds), including loss of a verified peer, it forces the fallback hotspot. A failed hotspot activation rebuilds the complete failure window before retrying, preventing NetworkManager event storms.
+- `pins-wifi-watchdog.timer` runs `pins-wifi-watchdog.sh` every 10s. Networks advertising a default gateway first use an interface-bound gateway ping. If ICMP is filtered, a fresh interface-bound ARP reply from the on-link gateway also counts as healthy, provided NetworkManager confirms an active infrastructure client with IPv4. This requires `iputils-arping`; cached neighbours, association alone, and Internet connectivity are not liveness evidence. A gatewayless network is healthy only when NetworkManager reports an active infrastructure profile with IPv4, identifies an on-link DHCP server, and `http://<DHCP-server>:8000/health` returns the same valid, non-local PINS identity on consecutive checks. The short probe never uses the API secret. After 3 consecutive failed checks (~30 seconds), including loss of a verified peer, it forces the fallback hotspot. A failed hotspot activation rebuilds the complete failure window before retrying, preventing NetworkManager event storms. Only genuine failures count: a valid but not yet confirmed PINS answer (`pending`) ends a failure streak, and a peer confirmed on the same association whose `/health` is briefly unavailable while a fresh ARP reply proves the link is reported `degraded` and kept for a bounded grace period (default 180 s, `PINS_WIFI_PEER_DEGRADED_GRACE`, 0–1800). See [docs/WIFI_PEER_RECOVERY.md](docs/WIFI_PEER_RECOVERY.md) for the status/exit-code contract and policies.
 - Newly created hotspot profiles use WPA2/RSN with CCMP for both pairwise and group encryption. With no configured band/channel, the effective default is 2.4 GHz channel 6; explicit settings (including 5 GHz) remain supported and the configured regulatory domain still applies. A null band/channel in the settings API means these defaults apply. Radio and security settings are included in the initial profile creation, so an invalid setting fails creation rather than silently starting an unintended profile. Existing active hotspots adopt these settings on their next recreation; package upgrades do not interrupt observing sessions to restart Wi-Fi.
 - As a mixed-package compatibility safeguard, a missing or invalid viability helper cannot reject ordinary router Wi-Fi: profile activation accepts a valid interface-specific default route and the watchdog keeps using its interface-bound gateway ping. Gatewayless networks still fail closed and require the complete verified-PINS-peer path.
 - The dispatcher, watchdog, and manual/API Wi-Fi connection path share `/run/pins-wifi-coordination.lock`. The dispatcher only serializes its atomic mode-file hand-off; all NetworkManager mutations are owned by the watchdog or the manual/API path.
@@ -372,8 +372,12 @@ kept even if a different saved network has a higher priority. Unavailable visibl
 networks are skipped after scanning; hidden profiles can still be attempted.
 
 The watchdog retries saved networks with a 120-second cooldown after hotspot
-fallback. On a single adapter it only retries when station inspection succeeds
-and no devices are associated with the AP; with separate client/hotspot adapters
+fallback; the cooldown starts when the watchdog's fallback AP comes up, not at
+the previous retry. Retries that end back on the AP double the interval up to
+10 minutes; a connection that lasts resets it. On a single adapter it only
+retries when station inspection succeeds, no devices are associated with the AP,
+and none left it in the last 5 minutes; the station check is repeated
+immediately before the AP is stopped. With separate client/hotspot adapters
 it can retry without disconnecting AP clients. Explicitly selecting `auto` also
 retries saved networks, including while AP clients are connected, so manual
 retries may interrupt access on a single adapter. `hotspot` skips client retries.

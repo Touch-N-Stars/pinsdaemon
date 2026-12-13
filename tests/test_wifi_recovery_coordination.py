@@ -23,11 +23,15 @@ class WifiRecoveryCoordinationTests(unittest.TestCase):
 
         lock_paths = {}
         for name, source in scripts.items():
+            # A test-only override may wrap the default; the default path is
+            # what production uses (systemd/sudo start with a clean env).
             match = re.search(
-                r'^COORDINATION_LOCK_FILE="([^"]+)"$', source, re.MULTILINE
+                r'^COORDINATION_LOCK_FILE="(?:\$\{PINS_WIFI_COORDINATION_LOCK_FILE:-([^"}]+)\}|([^"$]+))"$',
+                source,
+                re.MULTILINE,
             )
             self.assertIsNotNone(match, f"{name} must declare the shared lock")
-            lock_paths[name] = match.group(1)
+            lock_paths[name] = match.group(1) or match.group(2)
             self.assertIn("flock ", source, f"{name} must acquire the shared lock")
 
         self.assertEqual(
@@ -74,8 +78,11 @@ class WifiRecoveryCoordinationTests(unittest.TestCase):
         self.assertIn("timeout --kill-after=1s", source)
         self.assertIn("--health-timeout", source)
         self.assertIn("pins-wifi-watchdog.peer.json", source)
-        self.assertIn("status=healthy mode=gateway", source)
-        self.assertIn("status=healthy mode=pins-peer", source)
+        # Exit code, status, mode and reason must agree (behavior is covered
+        # by tests/test_wifi_watchdog_behavior.py).
+        self.assertIn("0:healthy:gateway:*|0:healthy:pins-peer:*)", source)
+        self.assertIn("2:pending:pins-peer:peer_identity_pending)", source)
+        self.assertIn("3:degraded:pins-peer:pins_peer_arp_reachable_health_unavailable)", source)
         self.assertIn("legacy_gateway_reachable", source)
         self.assertIn('ping -I "$CLIENT_IFACE"', source)
         self.assertIn('VIABILITY_REASON="compatibility_fallback"', source)

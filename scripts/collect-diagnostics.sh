@@ -134,6 +134,18 @@ collect_recovery_state() {
         printf '%s=' '/run/pins-wifi-watchdog.peer.json'
         cat /run/pins-wifi-watchdog.peer.json
     fi
+    # Last watchdog classification and background-retry bookkeeping (no
+    # secrets: statuses, monotonic times, counters and station counts).
+    for file in /run/pins-wifi-watchdog.status /run/pins-wifi-automanage.state.json /run/pins-wifi-automanage.last-attempt; do
+        if [ -f "$file" ] && [ ! -L "$file" ] \
+            && [ "$(stat -c %s "$file" 2>/dev/null || echo 4097)" -le 4096 ]; then
+            printf '%s=' "$file"
+            cat "$file"
+            echo
+        fi
+    done
+    # State times are CLOCK_MONOTONIC; uptime equals it on a Pi (no suspend).
+    printf 'uptime_seconds=%s\n' "$(cut -d' ' -f1 /proc/uptime 2>/dev/null)"
 }
 
 collect_regulatory_state() {
