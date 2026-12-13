@@ -16,6 +16,10 @@ Work directory files (written by system-upgrade.sh):
   installed.txt                dpkg-query: package, version, status abbrev
   policy.txt                   apt-cache policy for installed PINS packages
   dpkg-audit.txt               dpkg --audit after the transaction
+  configure.txt                output of `dpkg --configure -a` (interrupted installs)
+  dpkg-audit-before.txt        dpkg --audit right before planning
+  repair-plan.txt / .rc        simulation of `install -f --no-remove` (missing dependencies)
+  repair-check.txt             why that repair was refused, if it was
 """
 import argparse
 import fnmatch
@@ -97,6 +101,61 @@ def diagnostics(text):
     return lines[:MAX_DIAGNOSTIC_LINES]
 
 
+_AUDIT_PACKAGE_RE = re.compile(r"^ (\S+)(?:\s|$)")
+_CONFIGURE_PROBLEM_RE = re.compile(r"^dpkg: dependency problems prevent (?:configuration|processing triggers) of (\S+):$")
+
+
+def parse_audit(text):
+    """Package names listed by `dpkg --audit` (indented lines), in order."""
+    names = []
+    for line in (text or "").splitlines():
+        match = _AUDIT_PACKAGE_RE.match(line)
+        if match and match[1] not in names:
+            names.append(strip_arch(match[1]))
+    return names
+
+
+def parse_configure_problems(text):
+    """{package: [problem, ...]} from `dpkg --configure -a` output (LC_ALL=C)."""
+    problems = {}
+    current = None
+    for line in (text or "").splitlines():
+        match = _CONFIGURE_PROBLEM_RE.match(line)
+        if match:
+            current = strip_arch(match[1])
+            problems.setdefault(current, [])
+            continue
+        if current and line.startswith(" ") and line.strip():
+            problems[current].append(line.strip())
+            continue
+        current = None
+    # "X depends on Y; however:" + "Package Y is not installed." -> one sentence.
+    for name, lines in problems.items():
+        merged = []
+        for line in lines:
+            if merged and merged[-1].endswith("however:"):
+                merged[-1] = f"{merged[-1]} {line}"
+            else:
+                merged.append(line)
+        problems[name] = merged
+    return problems
+
+
+def broken_packages(audit_text, configure_text):
+    """[{"name", "problems"}] for packages dpkg could not finish installing."""
+    problems = parse_configure_problems(configure_text)
+    names = parse_audit(audit_text)
+    return [{"name": name, "problems": problems.get(name, [])} for name in names]
+
+
+def describe_broken(broken):
+    parts = []
+    for item in broken:
+        detail = "; ".join(item["problems"])
+        parts.append(f"{item['name']} ({detail})" if detail else item["name"])
+    return ", ".join(parts)
+
+
 def parse_installed(text):
     """{name: version} of fully installed packages from dpkg-query output."""
     installed = {}
@@ -137,9 +196,18 @@ def pins_pending(policy):
     return pending
 
 
-def check_plan(text, rc, protected):
+def check_plan(text, rc, protected, broken=(), repair_refusal=None):
     """(exit code, message) for a simulation, before anything is changed."""
     if rc != 0:
+        if broken:
+            reason = (f"Completing them automatically was refused: {repair_refusal.strip()}"
+                      if repair_refusal and repair_refusal.strip() else
+                      "APT cannot complete them from the configured repositories without removing packages.")
+            return EXIT_DEPENDENCY_PROBLEM, (
+                f"Packages are installed but not configured: {describe_broken(broken)}. {reason} "
+                "Nothing was changed. Reinstall the affected INDI driver from the PINS INDI driver list "
+                "(it also installs the dependencies from the driver's release) or remove it, then upgrade again."
+            )
         detail = "; ".join(line.strip() for line in diagnostics(text)) or f"apt-get exited with {rc}"
         return EXIT_DEPENDENCY_PROBLEM, f"APT cannot resolve the upgrade: {detail}"
     plan = parse_simulation(text)
@@ -231,6 +299,7 @@ def evaluate(workdir, protected):
             f"apt-get upgrade failed with exit code {upgrade_rc}; see the upgrade log for details.",
         )
     if audit:
+        report["brokenPackages"] = broken_packages(audit, _read(workdir, "configure.txt"))
         return finish(
             "interrupted", EXIT_DPKG_INTERRUPTED,
             "Package installation was interrupted and could not be completed automatically. "
@@ -275,6 +344,9 @@ def main(argv=None):
     p.add_argument("--rc", type=int, default=0)
     p.add_argument("--protected", nargs="*", default=[])
     p.add_argument("--report", help="write a blocked-upgrade report here when the plan is refused")
+    p.add_argument("--audit", help="dpkg --audit output taken before the simulation")
+    p.add_argument("--configure-log", help="output of the dpkg --configure -a attempt")
+    p.add_argument("--repair-check", help="why completing unconfigured packages was refused, if it was")
 
     p = sub.add_parser("pins-installed", help="print installed PINS package names")
     p.add_argument("installed")
@@ -291,7 +363,19 @@ def main(argv=None):
     if args.command == "check-plan":
         with open(args.simulation, encoding="utf-8", errors="replace") as f:
             text = f.read()
-        code, message = check_plan(text, args.rc, set(args.protected))
+        broken = []
+        if args.audit:
+            audit_dir, audit_name = os.path.split(os.path.abspath(args.audit))
+            configure = None
+            if args.configure_log:
+                configure_dir, configure_name = os.path.split(os.path.abspath(args.configure_log))
+                configure = _read(configure_dir, configure_name)
+            broken = broken_packages(_read(audit_dir, audit_name), configure)
+        refusal = None
+        if args.repair_check:
+            check_dir, check_name = os.path.split(os.path.abspath(args.repair_check))
+            refusal = _read(check_dir, check_name)
+        code, message = check_plan(text, args.rc, set(args.protected), broken, refusal)
         if code != EXIT_OK:
             print(message)
         if args.report and code != EXIT_OK:
@@ -301,6 +385,7 @@ def main(argv=None):
                 "message": message,
                 "exitCode": code,
                 "plannedChanges": parse_simulation(text),
+                "brokenPackages": broken,
                 "diagnostics": diagnostics(text),
             }
             with open(args.report, "w", encoding="utf-8") as f:
