@@ -816,6 +816,11 @@ List available packages from the latest GitHub release of:
 
 - Debug packages are excluded (`dbg`/`dbgsym` variants).
 - Supports filtering to only packages not currently installed.
+- `installed` is `true` only when dpkg reports the package fully configured.
+  A package left unpacked or half-configured (for example by a failed
+  dependency resolution) has `installed: false`, `needsRepair: true` and its
+  dpkg state in `installState`; it stays in the `onlyNotInstalled` list so that
+  installing it again repairs it.
 
 - **URL**: `GET /packages/indi3rdparty`
 - **Query params**:
@@ -834,7 +839,9 @@ List available packages from the latest GitHub release of:
         "architecture": "arm64",
         "downloadUrl": "https://github.com/acocalypso/indi3rdparty/releases/download/indi3rdparty-v2.1.9-14/indi-some-driver_1.2.3_arm64.deb",
         "installed": false,
-        "installedVersion": null
+        "installedVersion": null,
+        "installState": null,
+        "needsRepair": false
       }
     ]
   }
@@ -850,6 +857,40 @@ Install a selected package from the same release.
   }
   ```
 - **Response**: `JobResponse` object.
+
+The job (`install-indi-package.sh`, which runs `pins-indi-install.py` under the
+PINS package lock) changes nothing before every check has passed:
+
+1. The download URL must be `https://github.com/acocalypso/indi3rdparty/releases/download/<tag>/<file>`
+   with `<file>` decoding to the asset name; `%2B` (GitHub's escape for `+`) is the only escape allowed.
+2. The package and every dependency are downloaded from the same release and checked against the
+   release's size and SHA-256 digest, their file name, and the system architecture.
+3. `Depends`/`Pre-Depends` are resolved transitively (alternatives, versions, `Provides`): relations
+   that installed packages or the configured APT repositories satisfy are left to APT; others are
+   taken from assets of the same release.
+4. One `apt-get install` of all files is simulated. Removals, downgrades and changes to kernel,
+   firmware or PINS packages are refused, and so is any package that would overwrite a file of an
+   installed package it does not `Replace` (dpkg would stop half-way).
+5. The transaction runs once (`--no-remove`, no `-f` retry) and every package is verified to be
+   fully configured. Release dependencies are marked automatically installed.
+
+When dpkg already reports unconfigured packages, the same transaction is run with `--fix-broken`,
+still under every check above, so reinstalling a half-installed driver completes it.
+Diagnostics of the last run: `/var/log/pins-indi-install/report.json`.
+The last output line is `PINS_INDI_INSTALL_RESULT outcome=<installed|failed|blocked> code=<code>`.
+
+| Exit | Code | Meaning |
+| --- | --- | --- |
+| 0 | — | installed and configured |
+| 1 | `INDI_INSTALL_INVALID_REQUEST` | URL or asset name refused |
+| 30 | `INDI_INSTALL_DOWNLOAD_FAILED` | release metadata or download failed, or digest mismatch |
+| 31 | `INDI_INSTALL_INVALID_PACKAGE` | control data does not match the file name or architecture |
+| 32 | `INDI_INSTALL_DEPENDENCY_PROBLEM` | dependencies unavailable or conflicting (APT simulation failed) |
+| 33 | `INDI_INSTALL_UNSAFE_PLAN` | the plan removes, downgrades or changes protected packages |
+| 34 | `INDI_INSTALL_APT_FAILED` | `apt-get install` failed (not retried) |
+| 35 | `INDI_INSTALL_NOT_CONFIGURED` | finished, but a package is not fully configured |
+| 36 | `INDI_INSTALL_BUSY` | another PINS package operation holds the lock |
+| 37 | `INDI_INSTALL_FILE_CONFLICT` | a package would overwrite files of an installed package |
 
 Read current INDI 3rdparty registry (`3rdparty.json`) including all entries grouped by type.
 The registry `Name` is the INDI driver executable/selection identifier used by
@@ -1116,6 +1157,26 @@ report is attached to the final job record as `upgradeReport`.
 A known non-zero exit status always makes the job fail, whatever the log says.
 An interrupted earlier installation (`dpkg --audit` not empty) is completed
 with `dpkg --configure -a` before the upgrade. Nothing is retried automatically.
+
+If a package stays unconfigured because a dependency was never installed (an
+INDI driver whose library is not in the configured repositories), the upgrade
+lets APT install the missing dependencies with `install -f --no-remove`, but
+only when the simulation removes nothing, changes no kernel package and no new
+package would overwrite another package's files. Drivers are never removed.
+Otherwise it stops with `UPGRADE_DEPENDENCY_PROBLEM`; the report's
+`brokenPackages` names each unconfigured package and its unmet dependency, and
+`message` says why it could not be completed automatically.
+
+Recovery for a rig blocked this way: reinstall the driver from the INDI driver
+list (the installer adds the dependency from the driver's release; the list
+shows the driver with `needsRepair: true`), or remove it
+(`sudo apt-get remove <driver>`), then upgrade again. A pinsdaemon older than
+this fix cannot repair it itself; on such a rig check over SSH with
+`sudo apt-get -s install ./<library>.deb` (the library asset of the same
+release) and install it only if that shows no removals and dpkg reports no
+file conflict, or remove the driver. indi-libcamera 1.2-34 cannot be completed
+this way on Raspberry Pi OS: its librpicam-app ships files owned by
+rpicam-apps-core and librpicam-app1, so remove that driver.
 
 ### Dependency policy (legacy updaters)
 

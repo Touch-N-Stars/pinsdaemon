@@ -104,20 +104,28 @@ class AptSandbox:
         return result
 
     def add_package(self, name, version, depends=None, recommends=None, suggests=None, conflicts=None,
-                    breaks=None):
-        build = self.base / "build" / f"{name}_{version}"
+                    breaks=None, arch="all", provides=None, pre_depends=None, control_name=None,
+                    control_version=None, replaces=None, files=None):
+        """Build a package; control_name/control_version fake a file name that lies about its content."""
+        build = self.base / "build" / f"{name}_{version}_{arch}"
         (build / "DEBIAN").mkdir(parents=True)
         payload = build / "opt" / name
         payload.mkdir(parents=True)
         (payload / "version").write_text(version + "\n")
-        control = [f"Package: {name}", f"Version: {version}", "Architecture: all", "Maintainer: PINS tests <t@example.invalid>"]
-        for field, value in (("Depends", depends), ("Recommends", recommends), ("Suggests", suggests),
-                             ("Conflicts", conflicts), ("Breaks", breaks)):
+        for relative, content in (files or {}).items():  # paths below the private root, e.g. opt/shared/x
+            target = build / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        control = [f"Package: {control_name or name}", f"Version: {control_version or version}",
+                   f"Architecture: {arch}", "Maintainer: PINS tests <t@example.invalid>"]
+        for field, value in (("Pre-Depends", pre_depends), ("Depends", depends), ("Recommends", recommends),
+                             ("Suggests", suggests), ("Conflicts", conflicts), ("Breaks", breaks),
+                             ("Provides", provides), ("Replaces", replaces)):
             if value:
                 control.append(f"{field}: {value}")
         control.append(f"Description: PINS test package {name}")
         (build / "DEBIAN" / "control").write_text("\n".join(control) + "\n")
-        deb = self.base / "debs" / f"{name}_{version}_all.deb"
+        deb = self.base / "debs" / f"{name}_{version.split(':', 1)[-1]}_{arch}.deb"
         deb.parent.mkdir(exist_ok=True)
         self.run("dpkg-deb", "--root-owner-group", "--build", str(build), str(deb))
         self.packages[(name, version)] = deb

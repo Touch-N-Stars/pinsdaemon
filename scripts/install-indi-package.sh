@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "$#" -lt 2 ]]; then
-    echo "Usage: $0 <download_url> <asset_name> [--type <type>] [--label <label>]"
+    echo "Usage: $0 <download_url> <asset_name> [--type <type>] [--label <label>] [--dry-run]"
     exit 1
 fi
 
@@ -12,7 +12,11 @@ shift 2
 
 ENTRY_TYPE=""
 ENTRY_LABEL=""
+DRY_RUN=false
 INDI_3RDPARTY_JSON_PATH="${INDI_3RDPARTY_JSON_PATH:-/home/pi/Documents/INDI/3rdparty.json}"
+PINS_REPOSITORY_LOCK="${PINS_REPOSITORY_LOCK:-/run/lock/pins-repository.lock}"
+export PINS_INDI_INSTALL_LOG_DIR="${PINS_INDI_INSTALL_LOG_DIR:-/var/log/pins-indi-install}"
+INSTALL_HELPER="$(dirname "$0")/pins-indi-install.py"
 
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
@@ -23,6 +27,10 @@ while [[ "$#" -gt 0 ]]; do
                 exit 1
             fi
             shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            shift
             ;;
         --label)
             ENTRY_LABEL="${2:-}"
@@ -39,19 +47,8 @@ while [[ "$#" -gt 0 ]]; do
     esac
 done
 
-if [[ ! "$DOWNLOAD_URL" =~ ^https://github\.com/acocalypso/indi3rdparty/releases/download/[^/]+/[^/]+\.deb$ ]]; then
-    echo "Refusing to download from untrusted URL: $DOWNLOAD_URL"
-    exit 1
-fi
-
 if [[ "$ASSET_NAME" != *.deb ]]; then
     echo "Only .deb assets are supported"
-    exit 1
-fi
-
-URL_BASENAME="${DOWNLOAD_URL##*/}"
-if [[ "$URL_BASENAME" != "$ASSET_NAME" ]]; then
-    echo "Refusing asset name mismatch between URL and requested asset"
     exit 1
 fi
 
@@ -67,42 +64,34 @@ if [[ -z "$PACKAGE_NAME" ]]; then
     exit 1
 fi
 
-WORK_DIR=$(mktemp -d /tmp/pins-indi3rdparty-XXXXXX)
-cleanup() {
-    rm -rf "$WORK_DIR"
-}
-trap cleanup EXIT
-
-TARGET_PATH="$WORK_DIR/$ASSET_NAME"
-
-echo "Downloading $ASSET_NAME..."
-python3 - "$DOWNLOAD_URL" "$TARGET_PATH" <<'PY'
-import sys
-import urllib.request
-
-url = sys.argv[1]
-out = sys.argv[2]
-
-req = urllib.request.Request(url, headers={"User-Agent": "pinsdaemon-indi-installer/1.0"})
-with urllib.request.urlopen(req, timeout=30) as resp, open(out, "wb") as f:
-    while True:
-        chunk = resp.read(1024 * 1024)
-        if not chunk:
-            break
-        f.write(chunk)
-PY
-
-if [[ ! -s "$TARGET_PATH" ]]; then
-    echo "Download failed or produced empty file"
-    exit 1
+# Same lock as the system upgrade, the repository channel switch and plugin
+# installs: only one PINS package operation may change dpkg at a time.
+exec 9>"$PINS_REPOSITORY_LOCK"
+if ! flock -n 9; then
+    echo "Another PINS package operation is running; try again when it has finished."
+    echo "PINS_INDI_INSTALL_RESULT outcome=blocked code=INDI_INSTALL_BUSY"
+    exit 36
 fi
+export DEBIAN_FRONTEND=noninteractive
+# APT output is parsed by the helper; keep it in a fixed language.
+export LC_ALL=C LANG=C
 
-echo "Installing $ASSET_NAME..."
-if ! dpkg -i "$TARGET_PATH"; then
-    echo "Resolving dependencies..."
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get install -f -y
-    dpkg -i "$TARGET_PATH"
+# Validates the URL (GitHub writes '+' as %2B), downloads the package and the
+# release packages it depends on, simulates the APT transaction, refuses
+# removals and protected changes, installs once and verifies dpkg's state.
+HELPER_ARGS=(install --url "$DOWNLOAD_URL" --asset "$ASSET_NAME")
+if [[ "$DRY_RUN" == "true" ]]; then
+    HELPER_ARGS+=(--dry-run)
+fi
+HELPER_RC=0
+python3 "$INSTALL_HELPER" "${HELPER_ARGS[@]}" || HELPER_RC=$?
+if [[ "$HELPER_RC" -ne 0 ]]; then
+    echo "Installation failed: $ASSET_NAME (exit code $HELPER_RC). Details: $PINS_INDI_INSTALL_LOG_DIR/report.json"
+    exit "$HELPER_RC"
+fi
+if [[ "$DRY_RUN" == "true" ]]; then
+    echo "Dry run completed: $ASSET_NAME"
+    exit 0
 fi
 
 echo "Updating INDI 3rdparty registry at $INDI_3RDPARTY_JSON_PATH..."
