@@ -416,6 +416,10 @@ class IndiPackageInfo(BaseModel):
     downloadUrl: str
     installed: bool
     installedVersion: Optional[str] = None
+    # dpkg state when the package is known but not fully installed, e.g.
+    # "unpacked" after a failed dependency resolution; None otherwise.
+    installState: Optional[str] = None
+    needsRepair: bool = False
 
 
 class IndiPackagesResponse(BaseModel):
@@ -1433,34 +1437,69 @@ async def _debian_version_gt(candidate: str, baseline: str) -> bool:
     return (await proc.wait()) == 0
 
 
-async def _get_installed_package_versions() -> dict[str, str]:
+# dpkg's current package state (second letter of ${db:Status-Abbrev}).
+_DPKG_STATES = {
+    "n": "not-installed",
+    "c": "config-files",
+    "H": "half-installed",
+    "U": "unpacked",
+    "F": "half-configured",
+    "W": "triggers-awaited",
+    "t": "triggers-pending",
+    "i": "installed",
+}
+
+
+def _parse_package_states(output: str) -> dict[str, tuple[str, str]]:
+    """{name: (version, state)} from `dpkg-query -W -f='${Package}\\t${Version}\\t${db:Status-Abbrev}\\n'`.
+
+    A package is only "installed" when dpkg reports it fully configured
+    without an error flag; unpacked, half-configured, triggers-pending and
+    removed-with-config-files packages keep their own state.
+    """
+    states: dict[str, tuple[str, str]] = {}
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        name, version, abbrev = parts[0].strip(), parts[1].strip(), parts[2]
+        if not name or not version:
+            continue
+        state = _DPKG_STATES.get(abbrev[1:2], "unknown")
+        if state == "installed" and abbrev[2:3].strip():
+            state = "reinst-required"
+        if state == "not-installed":
+            continue
+        # Multi-arch packages can appear once per architecture; installed wins.
+        if name in states and states[name][1] == "installed":
+            continue
+        states[name] = (version, state)
+    return states
+
+
+async def _get_package_states() -> dict[str, tuple[str, str]]:
     proc = await asyncio.create_subprocess_exec(
         "dpkg-query",
         "-W",
-        "-f=${Package}\t${Version}\n",
+        "-f=${Package}\t${Version}\t${db:Status-Abbrev}\n",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     stdout, _ = await proc.communicate()
     if proc.returncode != 0:
         return {}
+    return _parse_package_states(stdout.decode(errors="replace"))
 
-    versions: dict[str, str] = {}
-    for line in stdout.decode(errors="replace").splitlines():
-        if "\t" not in line:
-            continue
-        name, version = line.split("\t", 1)
-        name = name.strip()
-        version = version.strip()
-        if not name or not version:
-            continue
-        versions[name] = version
-    return versions
+
+async def _get_installed_package_versions() -> dict[str, str]:
+    """Versions of fully installed (configured) packages only."""
+    states = await _get_package_states()
+    return {name: version for name, (version, state) in states.items() if state == "installed"}
 
 
 async def _build_indi_packages(only_not_installed: bool, name_filter: Optional[str]) -> list[IndiPackageInfo]:
     assets = await asyncio.to_thread(_fetch_indi_release_assets, INDI_RELEASE_API_URL)
-    installed_versions = await _get_installed_package_versions()
+    package_states = await _get_package_states()
 
     query = (name_filter or "").strip().lower()
     result: list[IndiPackageInfo] = []
@@ -1475,9 +1514,15 @@ async def _build_indi_packages(only_not_installed: bool, name_filter: Optional[s
             continue
 
         package_name, package_version, package_arch = _parse_deb_asset(asset_name)
-        installed_version = installed_versions.get(package_name)
-        installed = installed_version is not None
+        known_version, state = package_states.get(package_name, (None, None))
+        installed = state == "installed"
+        installed_version = known_version if installed else None
+        # Removed packages with leftover configuration are simply not installed;
+        # every other non-installed state is a broken installation to repair.
+        needs_repair = state not in (None, "installed", "config-files")
 
+        # Broken packages stay in the "not installed" list so they can be
+        # reinstalled together with their dependencies.
         if only_not_installed and installed:
             continue
 
@@ -1493,6 +1538,8 @@ async def _build_indi_packages(only_not_installed: bool, name_filter: Optional[s
                 downloadUrl=download_url,
                 installed=installed,
                 installedVersion=installed_version,
+                installState=state if needs_repair else None,
+                needsRepair=needs_repair,
             )
         )
 

@@ -25,6 +25,7 @@ STARTED_AT="$(date +%s)"
 UPGRADE_WORK_DIR="${PINS_UPGRADE_WORK_DIR:-/var/log/pins-upgrade}"
 REPORT_FILE=""
 REPORT_HELPER="$(dirname "$0")/pins-upgrade-report.py"
+FILE_CHECK_HELPER="$(dirname "$0")/pins-indi-install.py"
 PINS_REPOSITORY_LOCK="${PINS_REPOSITORY_LOCK:-/run/lock/pins-repository.lock}"
 
 write_job_state() {
@@ -307,17 +308,58 @@ hold_kernel_packages
 # half-configured packages; finishing their configuration is the safe recovery.
 if [[ -n "$(dpkg --audit 2>/dev/null)" ]]; then
     echo "Interrupted package installation detected; completing it with dpkg --configure -a..."
-    stdbuf -oL -eL dpkg --configure -a || echo "dpkg --configure -a failed; the upgrade report will include the remaining problem."
+    set +e
+    stdbuf -oL -eL dpkg --configure -a 2>&1 | tee "$UPGRADE_WORK_DIR/configure.txt"
+    CONFIGURE_RC="${PIPESTATUS[0]}"
+    set -e
+    if [[ "$CONFIGURE_RC" -ne 0 ]]; then
+        echo "dpkg --configure -a failed; the upgrade report will include the remaining problem."
+    fi
 fi
 
 echo "Running apt update..."
 stdbuf -oL -eL apt-get "${APT_LOCK_OPTION[@]}" update
 
+# A package can stay unconfigured because a dependency was never installed
+# (for example an INDI driver installed from its release without its library).
+# Let APT install such dependencies, but only when the simulation shows that
+# nothing is removed and no kernel package changes; drivers are never removed.
+if [[ -n "$(dpkg --audit 2>/dev/null)" ]]; then
+    echo "Some packages are still not configured; checking whether APT can install their missing dependencies without removing anything..."
+    simulate repair-plan install -f --no-remove --no-install-recommends
+    REPAIR_CHECK_RC=0
+    run_helper check-plan "$UPGRADE_WORK_DIR/repair-plan.txt" --rc "$(cat "$UPGRADE_WORK_DIR/repair-plan.rc")" \
+        --protected "${KERNEL_PACKAGE_CANDIDATES[@]}" >"$UPGRADE_WORK_DIR/repair-check.txt" || REPAIR_CHECK_RC=$?
+    # dpkg refuses a package that overwrites another package's files and stops
+    # half-way; APT's simulation cannot see that, so check the files first.
+    if [[ "$REPAIR_CHECK_RC" -eq 0 ]]; then
+        python3 "$FILE_CHECK_HELPER" check-apt-files install -f --no-remove --no-install-recommends \
+            >"$UPGRADE_WORK_DIR/repair-check.txt" 2>&1 || REPAIR_CHECK_RC=$?
+    fi
+    if [[ "$REPAIR_CHECK_RC" -eq 0 ]]; then
+        echo "Installing the missing dependencies..."
+        set +e
+        stdbuf -oL -eL apt-get "${APT_LOCK_OPTION[@]}" install -f -y --no-remove --no-install-recommends 2>&1 \
+            | tee "$UPGRADE_WORK_DIR/repair.log"
+        REPAIR_RC="${PIPESTATUS[0]}"
+        set -e
+        echo "$REPAIR_RC" >"$UPGRADE_WORK_DIR/repair.rc"
+        if [[ "$REPAIR_RC" -ne 0 ]]; then
+            echo "Installing the missing dependencies failed with exit code $REPAIR_RC."
+        fi
+    else
+        echo "The missing dependencies cannot be installed safely: $(cat "$UPGRADE_WORK_DIR/repair-check.txt")"
+    fi
+fi
+dpkg --audit >"$UPGRADE_WORK_DIR/dpkg-audit-before.txt" 2>&1 || true
+
 echo "Planning upgrade..."
 simulate plan upgrade "${APT_UPGRADE_FLAGS[@]}"
 PLAN_RC=0
 run_helper check-plan "$UPGRADE_WORK_DIR/plan.txt" --rc "$(cat "$UPGRADE_WORK_DIR/plan.rc")" \
-    --report "$REPORT_FILE" --protected "${KERNEL_PACKAGE_CANDIDATES[@]}" || PLAN_RC=$?
+    --report "$REPORT_FILE" --protected "${KERNEL_PACKAGE_CANDIDATES[@]}" \
+    --audit "$UPGRADE_WORK_DIR/dpkg-audit-before.txt" --configure-log "$UPGRADE_WORK_DIR/configure.txt" \
+    --repair-check "$UPGRADE_WORK_DIR/repair-check.txt" || PLAN_RC=$?
 if [[ "$PLAN_RC" -ne 0 ]]; then
     cat "$UPGRADE_WORK_DIR/plan.txt"
     echo "PINS_UPGRADE_RESULT outcome=blocked code=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["errorCode"])' "$REPORT_FILE" 2>/dev/null || echo UNKNOWN)"
