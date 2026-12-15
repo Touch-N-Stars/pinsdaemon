@@ -588,6 +588,10 @@ Alias endpoint for the same update behavior:
 - Automatic time synchronization (NTP) is paused only while the clock is set and
   is enabled again afterwards, also when setting the time fails. Once the device
   has Internet access, NTP takes over from the time the client sent.
+- The job fails if timezone or time could not be set or if NTP could not be
+  enabled again. The request waits up to 4 seconds for the result and answers
+  such a failure with HTTP 500. If the job takes longer, the response has status
+  `running`; follow `/jobs/{jobId}` for the result.
 
 ### Swap file size
 

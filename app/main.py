@@ -62,6 +62,8 @@ SCRIPT_PATH = os.getenv("UPDATE_SCRIPT_PATH", "/usr/local/bin/system-upgrade.sh"
 SAMBA_SCRIPT_PATH = os.getenv("SAMBA_SCRIPT_PATH", "/usr/local/bin/manage-samba.sh")
 SWAP_SCRIPT_PATH = os.getenv("SWAP_SCRIPT_PATH", "/usr/local/bin/manage-swap.py")
 SET_TIME_SCRIPT_PATH = os.getenv("SET_TIME_SCRIPT_PATH", "/usr/local/bin/set-system-time.sh")
+# Clients give up after 5 s; answer before that even if the helper is still busy.
+SET_TIME_WAIT_SECONDS = 4.0
 
 # Determine default path for wifi-scan.py
 # In production, it's /usr/local/bin/wifi-scan.py
@@ -3629,40 +3631,30 @@ async def set_system_time(request: SystemTimeRequest):
     Sets system timezone and system time (requires sudo).
     NTP is paused only while the clock is set and is always enabled afterwards.
     dateTime should be ISO-8601 and timezone should be an IANA timezone.
+    Failures within SET_TIME_WAIT_SECONDS are reported as HTTP 500, later ones
+    only by the job.
     """
     timezone_name = _validate_timezone_name(request.timezone)
     request_dt = _parse_request_datetime(request.dateTime)
-    target_zone = ZoneInfo(timezone_name)
-
     if request_dt.tzinfo is None:
-        target_dt = request_dt.replace(tzinfo=target_zone)
-    else:
-        target_dt = request_dt.astimezone(target_zone)
+        request_dt = request_dt.replace(tzinfo=ZoneInfo(timezone_name))
 
-    # Set timezone before setting local wall time.
+    # A Unix timestamp stays unambiguous when daylight saving time ends. The
+    # helper changes timezone, clock and NTP under one lock.
+    finished = asyncio.Event()
+    job_id = await job_manager.start_job(
+        ["sudo", "-n", SET_TIME_SCRIPT_PATH, str(int(request_dt.timestamp())), timezone_name],
+        on_finished=lambda _job: finished.set(),
+    )
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "sudo", "-n", "timedatectl", "set-timezone", timezone_name,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            detail = stderr.decode(errors="replace").strip() or stdout.decode(errors="replace").strip() or "timedatectl set-timezone failed"
-            raise HTTPException(status_code=500, detail=detail)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to set timezone: {e}")
+        await asyncio.wait_for(finished.wait(), timeout=SET_TIME_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        pass
 
-    # Format datetime for timedatectl set-time in device local timezone.
-    time_str = target_dt.strftime("%Y-%m-%d %H:%M:%S")
-    
-    # The helper pauses NTP, sets the clock and re-enables NTP, also on failure.
-    cmd = ["sudo", "-n", SET_TIME_SCRIPT_PATH, time_str]
-    
-    job_id = await job_manager.start_job(cmd)
     job = job_manager.get_job(job_id)
+    if job.status == JobStatus.FAILED:
+        detail = job.logs[-1] if job.logs else "Setting the system time failed"
+        raise HTTPException(status_code=500, detail=detail)
 
     return JobResponse(
         jobId=job.id,
