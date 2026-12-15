@@ -585,6 +585,9 @@ Alias endpoint for the same update behavior:
   }
   ```
 - **Response**: `JobResponse` object.
+- Automatic time synchronization (NTP) is paused only while the clock is set and
+  is enabled again afterwards, also when setting the time fails. Once the device
+  has Internet access, NTP takes over from the time the client sent.
 
 ### Swap file size
 

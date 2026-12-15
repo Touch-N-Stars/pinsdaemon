@@ -61,6 +61,7 @@ app.add_middleware(
 SCRIPT_PATH = os.getenv("UPDATE_SCRIPT_PATH", "/usr/local/bin/system-upgrade.sh")
 SAMBA_SCRIPT_PATH = os.getenv("SAMBA_SCRIPT_PATH", "/usr/local/bin/manage-samba.sh")
 SWAP_SCRIPT_PATH = os.getenv("SWAP_SCRIPT_PATH", "/usr/local/bin/manage-swap.py")
+SET_TIME_SCRIPT_PATH = os.getenv("SET_TIME_SCRIPT_PATH", "/usr/local/bin/set-system-time.sh")
 
 # Determine default path for wifi-scan.py
 # In production, it's /usr/local/bin/wifi-scan.py
@@ -3625,7 +3626,8 @@ async def get_system_time():
 @app.post("/system/time", response_model=JobResponse, dependencies=[Depends(verify_token)])
 async def set_system_time(request: SystemTimeRequest):
     """
-    Sets system timezone and system time using timedatectl (requires sudo).
+    Sets system timezone and system time (requires sudo).
+    NTP is paused only while the clock is set and is always enabled afterwards.
     dateTime should be ISO-8601 and timezone should be an IANA timezone.
     """
     timezone_name = _validate_timezone_name(request.timezone)
@@ -3636,22 +3638,6 @@ async def set_system_time(request: SystemTimeRequest):
         target_dt = request_dt.replace(tzinfo=target_zone)
     else:
         target_dt = request_dt.astimezone(target_zone)
-
-    # First, disable NTP (Automatic time synchronization) to avoid errors
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "sudo", "-n", "timedatectl", "set-ntp", "false",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        stdout, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            detail = stderr.decode(errors="replace").strip() or stdout.decode(errors="replace").strip() or "timedatectl set-ntp failed"
-            raise HTTPException(status_code=500, detail=detail)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to disable NTP: {e}")
 
     # Set timezone before setting local wall time.
     try:
@@ -3672,8 +3658,8 @@ async def set_system_time(request: SystemTimeRequest):
     # Format datetime for timedatectl set-time in device local timezone.
     time_str = target_dt.strftime("%Y-%m-%d %H:%M:%S")
     
-    # We use sudo timedatectl set-time "..."
-    cmd = ["sudo", "-n", "timedatectl", "set-time", time_str]
+    # The helper pauses NTP, sets the clock and re-enables NTP, also on failure.
+    cmd = ["sudo", "-n", SET_TIME_SCRIPT_PATH, time_str]
     
     job_id = await job_manager.start_job(cmd)
     job = job_manager.get_job(job_id)
