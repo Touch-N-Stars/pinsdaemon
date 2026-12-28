@@ -111,10 +111,12 @@ entry_label = (sys.argv[4] or "").strip()
 
 allowed_types = {
     "camera",
+    "dome",
     "filterwheel",
     "flatpanel",
     "focuser",
     "rotator",
+    "safetymonitor",
     "switches",
     "telescope",
     "weather",
@@ -124,6 +126,7 @@ aliases = {
     "cameras": "camera",
     "ccd": "camera",
     "ccds": "camera",
+    "domes": "dome",
     "filterwheels": "filterwheel",
     "flatpanels": "flatpanel",
     "focusers": "focuser",
@@ -134,10 +137,12 @@ aliases = {
 
 driver_type_suffixes = {
     "camera": ("ccd", "camera"),
+    "dome": ("dome", "rolloff"),
     "filterwheel": ("wheel", "filterwheel"),
     "flatpanel": ("flat", "flatpanel", "lightbox", "light", "dustcap"),
     "focuser": ("focus", "focuser"),
     "rotator": ("rotator",),
+    "safetymonitor": ("safetymonitor", "safety"),
     "switches": ("switch", "aux"),
     "telescope": ("mount", "telescope"),
     "weather": ("weather", "meteo", "gps"),
@@ -159,6 +164,10 @@ def type_from_group(group_raw: str) -> str:
 
     if "camera" in g or "ccd" in g:
         return "camera"
+    if "dome" in g:
+        return "dome"
+    if "safety" in g:
+        return "safetymonitor"
     if "filter" in g:
         return "filterwheel"
     if "flat" in g or "light" in g or "dust" in g:
@@ -177,6 +186,10 @@ def type_from_group(group_raw: str) -> str:
 def type_from_driver_name(driver_name: str) -> str:
     n = driver_name.strip().lower()
 
+    if "dome" in n or "rolloff" in n:
+        return "dome"
+    if "safety" in n:
+        return "safetymonitor"
     if any(token in n for token in ("ccd", "camera", "asi", "qhy", "svbony", "gphoto")):
         return "camera"
     if any(token in n for token in ("filter", "wheel")):
@@ -223,48 +236,6 @@ def label_from_driver_name(driver_name: str) -> str:
     return base.upper()
 
 
-def is_supported_driver_name(driver_name: str) -> bool:
-    n = driver_name.strip().lower()
-    return bool(n)
-
-
-def package_hint_tokens(package_name_raw: str) -> list[str]:
-    n = package_name_raw.strip().lower()
-    if n.startswith("indi-"):
-        n = n[5:]
-
-    n = n.replace("3rdparty", "")
-    for suffix in ("base", "driver", "drivers", "plugin", "plugins"):
-        if n.endswith(suffix):
-            n = n[: -len(suffix)]
-
-    tokens: list[str] = []
-    for token in re.split(r"[^a-z0-9]+", n):
-        t = token.strip()
-        if len(t) >= 3:
-            tokens.append(t)
-    return sorted(set(tokens))
-
-
-def filter_entries_by_package_hint(
-    package_name_raw: str,
-    entries: list[tuple[str, str, str]],
-) -> list[tuple[str, str, str]]:
-    tokens = package_hint_tokens(package_name_raw)
-    if not tokens:
-        return entries
-
-    filtered: list[tuple[str, str, str]] = []
-    for name, label, dtype in entries:
-        normalized = name.lower().replace("indi_", "")
-        if any(token in normalized for token in tokens):
-            filtered.append((name, label, dtype))
-
-    if filtered:
-        return filtered
-    return entries
-
-
 def list_package_files(pkg: str) -> list[str]:
     proc = subprocess.run(
         ["dpkg-query", "-L", pkg],
@@ -294,7 +265,9 @@ def list_package_xml_files(pkg_files: list[str]) -> list[str]:
 def list_package_driver_binaries(pkg_files: list[str]) -> list[str]:
     known_non_driver_bins = {
         "indi_eval",
+        "indi_getdevice",
         "indi_getprop",
+        "indi_hid_test",
         "indi_setprop",
     }
 
@@ -342,59 +315,69 @@ def resolve_xml_driver_name(
     return xml_name, None
 
 
-def discover_drivers(pkg: str) -> tuple[list[tuple[str, str, str]], list[str], list[str], list[str], list[tuple[str, str]]]:
+def read_driver_xml(path: str) -> Optional[ET.Element]:
+    """Driver files may hold several root elements, so they are read inside one."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        return ET.fromstring("<root>" + re.sub(r"<\?xml[^>]*\?>", "", text.lstrip("\ufeff")) + "</root>")
+    except Exception:
+        return None
+
+
+def driver_name_of(device: ET.Element) -> str:
+    # INDI names the program in <driver>; the attributes are an older form.
+    return (device.findtext("driver") or device.get("driver") or device.get("name") or "").strip()
+
+
+def label_of(name: str, models: list[str]) -> str:
+    """One program often drives many models: name up to three of them, as PINS does."""
+    if not models:
+        return name
+    label = " / ".join(models[:3])
+    return f"{label} / \u2026" if len(models) > 3 else label
+
+
+def discover_drivers(pkg: str) -> tuple[list[tuple[str, str, str]], list[str], list[str], list[tuple[str, str]]]:
     pkg_files = list_package_files(pkg)
     discovered_from_xml: list[tuple[str, str, str]] = []
     discovered_from_bins: list[tuple[str, str, str]] = []
-    ignored_unsupported_names: list[str] = []
     xml_aliases: list[tuple[str, str]] = []
     xml_files = list_package_xml_files(pkg_files)
     bin_files = list_package_driver_binaries(pkg_files)
     bin_names = {os.path.basename(path).strip() for path in bin_files}
+    types_by_name: dict[str, str] = {}
+    models_by_name: dict[str, list[str]] = {}
 
     for xml_path in xml_files:
-        try:
-            root = ET.parse(xml_path).getroot()
-        except Exception:
+        root = read_driver_xml(xml_path)
+        if root is None:
             continue
 
-        found_in_group = False
-        for group_node in root.findall(".//devGroup"):
-            group = type_from_group(group_node.get("group", ""))
-            for device in group_node.findall(".//device"):
-                name = (device.get("driver") or device.get("name") or "").strip()
-                label = (device.get("label") or name).strip()
-                if name:
-                    if not is_supported_driver_name(name):
-                        ignored_unsupported_names.append(name)
-                        continue
-                    resolved_name, alias_name = resolve_xml_driver_name(name, group, bin_names)
-                    if alias_name:
-                        xml_aliases.append((alias_name, resolved_name))
-                    discovered_from_xml.append((resolved_name, label if label else resolved_name, group))
-                    found_in_group = True
+        grouped = [
+            (device, type_from_group(group_node.get("group", "")))
+            for group_node in root.iter("devGroup")
+            for device in group_node.iter("device")
+        ]
+        for device, group in grouped or [(device, "switches") for device in root.iter("device")]:
+            name = driver_name_of(device)
+            if not name:
+                continue
+            resolved_name, alias_name = resolve_xml_driver_name(name, group, bin_names)
+            if alias_name:
+                xml_aliases.append((alias_name, resolved_name))
+            types_by_name.setdefault(resolved_name, group)
+            models = models_by_name.setdefault(resolved_name, [])
+            label = (device.get("label") or "").strip()
+            if label and label not in models:
+                models.append(label)
 
-        if found_in_group:
-            continue
-
-        for device in root.findall(".//device"):
-            name = (device.get("driver") or device.get("name") or "").strip()
-            label = (device.get("label") or name).strip()
-            if name:
-                if not is_supported_driver_name(name):
-                    ignored_unsupported_names.append(name)
-                    continue
-                resolved_name, alias_name = resolve_xml_driver_name(name, "switches", bin_names)
-                if alias_name:
-                    xml_aliases.append((alias_name, resolved_name))
-                discovered_from_xml.append((resolved_name, label if label else resolved_name, "switches"))
+    for name, dtype in types_by_name.items():
+        discovered_from_xml.append((name, label_of(name, models_by_name[name]), dtype))
 
     for bin_path in bin_files:
         name = os.path.basename(bin_path).strip()
         if not name:
-            continue
-        if not is_supported_driver_name(name):
-            ignored_unsupported_names.append(name)
             continue
         discovered_from_bins.append((name, label_from_driver_name(name), type_from_driver_name(name)))
 
@@ -409,11 +392,10 @@ def discover_drivers(pkg: str) -> tuple[list[tuple[str, str, str]], list[str], l
     xml_names = sorted({name for name, _, _ in discovered_from_xml})
     bin_names = sorted({name for name, _, _ in discovered_from_bins})
     bin_only_names = [name for name in bin_names if name not in set(xml_names)]
-    ignored_names = sorted(set(ignored_unsupported_names))
     aliases = sorted(set(xml_aliases))
 
     merged_entries = [merged_by_name[name] for name in sorted(merged_by_name.keys())]
-    return merged_entries, xml_names, bin_only_names, ignored_names, aliases
+    return merged_entries, xml_names, bin_only_names, aliases
 
 
 def summarize_names(names: list[str], max_items: int = 20) -> str:
@@ -428,13 +410,11 @@ if entry_type:
     entry_type = normalize_type(entry_type)
 
 (
-    all_discovered_entries,
+    entries,
     xml_driver_names,
     bin_only_driver_names,
-    ignored_unsupported_driver_names,
     xml_driver_aliases,
 ) = discover_drivers(package_name)
-entries = filter_entries_by_package_hint(package_name, all_discovered_entries)
 if not entries:
     print(
         "Warning: no INDI drivers discovered from installed package; "
@@ -453,11 +433,10 @@ print(f"  Binary fallback drivers: {summarize_names(bin_only_driver_names)}")
 if xml_driver_aliases:
     alias_summary = summarize_names([f"{source} -> {target}" for source, target in xml_driver_aliases])
     print(f"  Resolved XML driver aliases: {alias_summary}")
-if ignored_unsupported_driver_names:
-    print(
-        f"  Ignored unsupported drivers ({len(ignored_unsupported_driver_names)}): "
-        f"{summarize_names(ignored_unsupported_driver_names)}"
-    )
+
+# Marks what this script found out by itself, so that PINS can tell it from a
+# type or label somebody chose. Older plugins ignore the field.
+automatic = not (len(entries) == 1 and (entry_type or entry_label))
 
 if entry_type:
     if len(entries) == 1:
@@ -480,18 +459,16 @@ elif entry_label and len(entries) > 1:
         file=sys.stderr,
     )
 
-all_discovered_names = {name for name, _, _ in all_discovered_entries}
-selected_names = {name for name, _, _ in entries}
-ignored_unsupported_names = set(ignored_unsupported_driver_names)
-xml_alias_names = {source for source, _ in xml_driver_aliases}
-non_selected_discovered_names = (all_discovered_names - selected_names) | ignored_unsupported_names | xml_alias_names
+stale_alias_names = {source for source, _ in xml_driver_aliases} - {name for name, _, _ in entries}
 
 default_data = {
     "camera": [],
+    "dome": [],
     "filterwheel": [],
     "flatpanel": [],
     "focuser": [],
     "rotator": [],
+    "safetymonitor": [],
     "switches": [],
     "telescope": [],
     "weather": [],
@@ -519,20 +496,20 @@ if isinstance(loaded_data, dict) and (
 ):
     print("Added missing 'camera' section to existing INDI 3rdparty registry")
 
-if non_selected_discovered_names:
+if stale_alias_names:
     pruned_count = 0
     for bucket_name, bucket_entries in list(data.items()):
         if not isinstance(bucket_entries, list):
             continue
         kept = []
         for existing in bucket_entries:
-            if isinstance(existing, dict) and existing.get("Name") in non_selected_discovered_names:
+            if isinstance(existing, dict) and existing.get("Name") in stale_alias_names:
                 pruned_count += 1
                 continue
             kept.append(existing)
         data[bucket_name] = kept
     if pruned_count > 0:
-        print(f"Pruned {pruned_count} non-selected discovered driver entr(y/ies) from registry")
+        print(f"Pruned {pruned_count} stale driver alias entr(y/ies) from registry")
 
 for name, label, dtype in entries:
     # Remove stale duplicates across other buckets when the same driver name is reassigned.
@@ -548,6 +525,8 @@ for name, label, dtype in entries:
         ]
 
     entry = {"Name": name, "Label": label, "Type": dtype}
+    if automatic:
+        entry["Auto"] = True
     bucket = data.setdefault(dtype, [])
     updated = False
     for idx, existing in enumerate(bucket):

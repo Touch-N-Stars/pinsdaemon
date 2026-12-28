@@ -904,6 +904,11 @@ The registry `Name` is the INDI driver executable/selection identifier used by
 the equipment setup flow. Use `Label` for the human-readable display name.
 During package installation, XML driver aliases are resolved to installed driver
 binary names when possible so multi-device drivers remain connectable.
+Every driver of the installed package is registered. PINS detects installed
+drivers itself; `3rdparty.json` is kept for older Touch-N-Stars plugins and for
+corrections of a label or an unknown type. Entries the installer wrote without
+a given label or type carry `"Auto": true` in the file; editing one through the
+API removes the mark and makes it a correction.
 
 - **URL**: `GET /packages/indi3rdparty/registry`
 - **Response**:
@@ -915,10 +920,12 @@ binary names when possible so multi-device drivers remain connectable.
       "camera": [
         {"Name": "indi_asi_ccd", "Label": "ASI CCD", "Type": "camera"}
       ],
+      "dome": [],
       "filterwheel": [],
       "flatpanel": [],
       "focuser": [],
       "rotator": [],
+      "safetymonitor": [],
       "switches": [
         {"Name": "indi_something_switch", "Label": "SOMETHING SWITCH", "Type": "switches"}
       ],
