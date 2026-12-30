@@ -151,6 +151,8 @@ PROTECTED_PLUGIN_PACKAGES = {
     "pins-plugin-polaralignment"
 }
 ALLOWED_INDI_3RDPARTY_TYPES = {
+    "dome",
+    "safetymonitor",
     "filterwheel",
     "flatpanel",
     "focuser",
@@ -200,10 +202,12 @@ DIAGNOSTICS_RETENTION_SECONDS = max(300, int(os.getenv("DIAGNOSTICS_RETENTION_SE
 INDI_3RDPARTY_JSON_PATH = os.getenv("INDI_3RDPARTY_JSON_PATH", "/home/pi/Documents/INDI/3rdparty.json")
 INDI_3RDPARTY_REGISTRY_TYPES = [
     "camera",
+    "dome",
     "filterwheel",
     "flatpanel",
     "focuser",
     "rotator",
+    "safetymonitor",
     "switches",
     "telescope",
     "weather",
@@ -1577,6 +1581,7 @@ def _normalize_indi_3rdparty_type(value: Optional[str]) -> Optional[str]:
         "cameras": "camera",
         "ccd": "camera",
         "ccds": "camera",
+        "domes": "dome",
         "filterwheels": "filterwheel",
         "flatpanels": "flatpanel",
         "focusers": "focuser",
@@ -1605,7 +1610,7 @@ def _normalize_optional_text(value: Optional[str], field_name: str) -> Optional[
     return candidate
 
 
-def _default_indi_3rdparty_registry() -> Dict[str, List[Dict[str, str]]]:
+def _default_indi_3rdparty_registry() -> Dict[str, List[Dict[str, Any]]]:
     return {bucket: [] for bucket in INDI_3RDPARTY_REGISTRY_TYPES}
 
 
@@ -1630,7 +1635,7 @@ def _read_indi_3rdparty_registry_text() -> str:
         raise HTTPException(status_code=500, detail=f"Unable to read INDI 3rdparty registry: {exc}")
 
 
-def _load_indi_3rdparty_registry() -> Dict[str, List[Dict[str, str]]]:
+def _load_indi_3rdparty_registry() -> Dict[str, List[Dict[str, Any]]]:
     normalized = _default_indi_3rdparty_registry()
     text = _read_indi_3rdparty_registry_text()
     if not text.strip():
@@ -1649,7 +1654,7 @@ def _load_indi_3rdparty_registry() -> Dict[str, List[Dict[str, str]]]:
         if not isinstance(raw_entries, list):
             continue
 
-        seen_by_name: dict[str, Dict[str, str]] = {}
+        seen_by_name: dict[str, Dict[str, Any]] = {}
         for raw in raw_entries:
             if not isinstance(raw, dict):
                 continue
@@ -1668,13 +1673,19 @@ def _load_indi_3rdparty_registry() -> Dict[str, List[Dict[str, str]]]:
                 "Label": label,
                 "Type": bucket,
             }
+            # Written by the installer without anybody choosing label or type; editing the entry drops it.
+            if raw.get("Auto") is True:
+                seen_by_name[name]["Auto"] = True
+            # The user chose the type here. Without the mark it may be the guess of an older installer.
+            if raw.get("TypeByUser") is True:
+                seen_by_name[name]["TypeByUser"] = True
 
         normalized[bucket] = sorted(seen_by_name.values(), key=lambda entry: entry["Name"].lower())
 
     return normalized
 
 
-def _write_indi_3rdparty_registry(data: Dict[str, List[Dict[str, str]]]) -> None:
+def _write_indi_3rdparty_registry(data: Dict[str, List[Dict[str, Any]]]) -> None:
     payload = json.dumps(data, indent=2) + "\n"
     path = INDI_3RDPARTY_JSON_PATH
     directory = os.path.dirname(path)
@@ -1717,7 +1728,7 @@ def _write_indi_3rdparty_registry(data: Dict[str, List[Dict[str, str]]]) -> None
         raise HTTPException(status_code=500, detail=f"Unable to write INDI 3rdparty registry: {exc}")
 
 
-def _build_indi_3rdparty_registry_response(data: Dict[str, List[Dict[str, str]]]) -> Indi3rdpartyRegistryResponse:
+def _build_indi_3rdparty_registry_response(data: Dict[str, List[Dict[str, Any]]]) -> Indi3rdpartyRegistryResponse:
     total_entries = sum(len(entries) for entries in data.values())
     return Indi3rdpartyRegistryResponse(
         updatedAt=datetime.utcnow().isoformat(timespec="seconds") + "Z",
@@ -2389,7 +2400,7 @@ async def update_indi3rdparty_registry_entry(entry_name: str, request: Indi3rdpa
 
     source_bucket: Optional[str] = None
     source_index: Optional[int] = None
-    source_entry: Optional[Dict[str, str]] = None
+    source_entry: Optional[Dict[str, Any]] = None
 
     for bucket in INDI_3RDPARTY_REGISTRY_TYPES:
         entries = data.get(bucket, [])
@@ -2418,26 +2429,24 @@ async def update_indi3rdparty_registry_entry(entry_name: str, request: Indi3rdpa
     # Remove original entry from its current bucket.
     data[source_bucket].pop(source_index)
 
-    updated_entry = {
+    updated_entry: Dict[str, Any] = {
         "Name": target_name,
         "Label": target_label,
         "Type": target_type,
     }
+    if request.Type is not None or source_entry.get("TypeByUser"):
+        updated_entry["TypeByUser"] = True
 
     data.setdefault(target_type, []).append(updated_entry)
 
     # Keep output deterministic and avoid duplicates by Name per bucket.
     for bucket in INDI_3RDPARTY_REGISTRY_TYPES:
-        deduped: dict[str, Dict[str, str]] = {}
+        deduped: dict[str, Dict[str, Any]] = {}
         for entry in data.get(bucket, []):
             name = entry.get("Name", "")
             if not name:
                 continue
-            deduped[name] = {
-                "Name": name,
-                "Label": entry.get("Label", name),
-                "Type": bucket,
-            }
+            deduped[name] = {**entry, "Name": name, "Label": entry.get("Label", name), "Type": bucket}
         data[bucket] = sorted(deduped.values(), key=lambda entry: entry["Name"].lower())
 
     _write_indi_3rdparty_registry(data)
