@@ -908,7 +908,11 @@ Every driver of the installed package is registered. PINS detects installed
 drivers itself; `3rdparty.json` is kept for older Touch-N-Stars plugins and for
 corrections of a label or an unknown type. Entries the installer wrote without
 a given label or type carry `"Auto": true` in the file; editing one through the
-API removes the mark and makes it a correction.
+API removes the mark and makes it a correction. A type given through the API is
+marked `"TypeByUser": true`: the plugin adds it to the types PINS knows, and a
+later installation or update of the package leaves the entry alone. The type of
+an entry without the mark may be the guess of an older installer and only counts
+while INDI itself names none.
 
 - **URL**: `GET /packages/indi3rdparty/registry`
 - **Response**:

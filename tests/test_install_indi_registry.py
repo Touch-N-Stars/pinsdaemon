@@ -202,6 +202,17 @@ class IndiRegistryDiscoveryTests(unittest.TestCase):
         # Its name has nothing in common with the package, which used to hide it
         self.assertEqual(data["dome"], [{"Name": "indi_other_roof", "Label": "Roof", "Type": "dome", "Auto": True}])
 
+    def test_package_update_leaves_a_type_the_user_chose(self):
+        xml = """<driversList><devGroup group="Focusers">
+          <device label="Thing"><driver name="Thing">indi_thing_focus</driver></device>
+        </devGroup></driversList>"""
+        chosen = {"Name": "indi_thing_focus", "Label": "Mine", "Type": "rotator", "TypeByUser": True}
+
+        data = self.update_registry("indi-thing", xml, ["indi_thing_focus"], {"rotator": [chosen]})
+
+        self.assertEqual(data["rotator"], [chosen])
+        self.assertEqual(data["focuser"], [])
+
     def test_existing_dome_and_safety_monitor_entries_survive(self):
         dome = {"Name": "indi_my_dome", "Label": "My dome", "Type": "dome"}
         safety = {"Name": "indi_my_safety", "Label": "My monitor", "Type": "safetymonitor"}
@@ -253,9 +264,28 @@ class IndiRegistryApiTests(unittest.TestCase):
             data = json.loads(path.read_text(encoding="utf-8"))
 
         self.assertEqual(response.totalEntries, 3)
-        self.assertEqual(data["dome"], [{"Name": "indi_a", "Label": "A", "Type": "dome"}])
+        self.assertEqual(data["dome"], [{"Name": "indi_a", "Label": "A", "Type": "dome", "TypeByUser": True}])
         self.assertTrue(data["switches"][0]["Auto"])
         self.assertEqual(data["safetymonitor"][0]["Name"], "indi_c")
+
+    def test_only_a_given_type_is_marked_as_the_users(self):
+        from app import main
+
+        def edit(**changes):
+            asyncio.run(
+                main.update_indi3rdparty_registry_entry("indi_a", main.Indi3rdpartyRegistryEntryUpdateRequest(**changes))
+            )
+            return json.loads(path.read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "3rdparty.json"
+            path.write_text(json.dumps({"switches": [{"Name": "indi_a", "Label": "A"}]}), encoding="utf-8")
+
+            with mock.patch.object(main, "INDI_3RDPARTY_JSON_PATH", str(path)):
+                self.assertNotIn("TypeByUser", edit(Label="B")["switches"][0])
+                # The same type again confirms it
+                self.assertTrue(edit(Type="switches")["switches"][0]["TypeByUser"])
+                self.assertTrue(edit(Label="C")["switches"][0]["TypeByUser"])
 
 
 if __name__ == "__main__":

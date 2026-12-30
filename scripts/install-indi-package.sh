@@ -511,7 +511,18 @@ if stale_alias_names:
     if pruned_count > 0:
         print(f"Pruned {pruned_count} stale driver alias entr(y/ies) from registry")
 
+chosen_by_user = {
+    existing.get("Name")
+    for bucket_entries in data.values()
+    for existing in bucket_entries
+    if isinstance(existing, dict) and existing.get("TypeByUser") is True
+}
+
 for name, label, dtype in entries:
+    # An update of the package must not undo a type the user chose.
+    if automatic and name in chosen_by_user:
+        continue
+
     # Remove stale duplicates across other buckets when the same driver name is reassigned.
     for bucket_name, bucket_entries in data.items():
         if bucket_name == dtype:

@@ -1676,6 +1676,9 @@ def _load_indi_3rdparty_registry() -> Dict[str, List[Dict[str, Any]]]:
             # Written by the installer without anybody choosing label or type; editing the entry drops it.
             if raw.get("Auto") is True:
                 seen_by_name[name]["Auto"] = True
+            # The user chose the type here. Without the mark it may be the guess of an older installer.
+            if raw.get("TypeByUser") is True:
+                seen_by_name[name]["TypeByUser"] = True
 
         normalized[bucket] = sorted(seen_by_name.values(), key=lambda entry: entry["Name"].lower())
 
@@ -2397,7 +2400,7 @@ async def update_indi3rdparty_registry_entry(entry_name: str, request: Indi3rdpa
 
     source_bucket: Optional[str] = None
     source_index: Optional[int] = None
-    source_entry: Optional[Dict[str, str]] = None
+    source_entry: Optional[Dict[str, Any]] = None
 
     for bucket in INDI_3RDPARTY_REGISTRY_TYPES:
         entries = data.get(bucket, [])
@@ -2426,11 +2429,13 @@ async def update_indi3rdparty_registry_entry(entry_name: str, request: Indi3rdpa
     # Remove original entry from its current bucket.
     data[source_bucket].pop(source_index)
 
-    updated_entry = {
+    updated_entry: Dict[str, Any] = {
         "Name": target_name,
         "Label": target_label,
         "Type": target_type,
     }
+    if request.Type is not None or source_entry.get("TypeByUser"):
+        updated_entry["TypeByUser"] = True
 
     data.setdefault(target_type, []).append(updated_entry)
 
